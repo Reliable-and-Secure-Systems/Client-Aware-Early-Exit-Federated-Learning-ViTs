@@ -99,6 +99,52 @@ The overall procedure can be summarized in the following steps:
     \item Keep the server model complete so that all exits remain analyzable throughout training.
 \end{enumerate}
 
+\section{Implementation Changes in the Final Version}
+The final implementation changes can be summarized very simply: the project was transformed from a setup in which \emph{all clients trained the full model and early exits were used only at inference time} into a setup in which \emph{each client trains only the prefix of the model up to its assigned early exit}. In the new system, deeper layers do not practically exist for a shallow client, the server still keeps the full model, and the client-to-exit assignment is driven by the complexity of each client's data.
+
+\subsection{System Logic After the Changes}
+Assume there are six clients and six exits. If a client is assigned to exit 1, it only trains the patch embedding, Transformer block 1, and exit head 1. If a client is assigned to exit 2, it only trains the model up to block 2 and exit head 2. If a client is assigned to exit 6, it effectively receives the deepest subnet. Therefore, once a client is assigned to a given exit, parameters beyond that boundary are no longer part of that client's local model.
+
+One important clarification is required for Vision Transformers. In a ViT, it is not technically accurate to describe the exits as being placed ``after the second convolution'' in the same sense as in a CNN, because the main convolution in this architecture is only used for patch embedding. For that reason, the exits were placed after Transformer blocks rather than before the attention stack. Concretely, exit 1 is after block 1, exit 2 is after block 2, and so on until exit 6 after block 6. This is conceptually appropriate because some clients may not need deeper attention-based processing, while others may benefit from it.
+
+\subsection{Changes in \code{models/vit.py}}
+The core idea was implemented in \code{models/vit.py}. Previously, the model always executed all six Transformer blocks. In the final version, a new function named \code{forward\_until\_exit(...)} was introduced so that the model can stop at a specified exit and return only the logits up to that boundary. This is the mechanism that makes prefix-only local training possible.
+
+In addition, three utilities were added. The function \code{covered\_parameter\_names(...)} determines exactly which parameters belong to the active subnet for a given client. The function \code{active\_state\_dict(...)} returns only those active parameters, which is important when a client sends its local update back to the server. The function \code{trainable\_parameters(...)} ensures that only the parameters inside the assigned subnet are marked as trainable. Finally, \code{EarlyExitLoss} was modified so that it can compute loss only up to a specified \code{max\_exit}. In summary, the model can now execute and optimize a true subnet ending at a client-specific exit.
+
+\subsection{Changes in \code{src/client.py}}
+The client behavior was redesigned in \code{src/client.py}. The \code{Client} class now stores the fields \code{assigned\_exit}, \code{complexity\_score}, \code{complexity\_breakdown}, and \code{partition\_profile}. These additions make it possible to associate each client with both a model boundary and a train-only estimate of data difficulty.
+
+The \code{train()} function was changed so that a client no longer trains the full model. Instead, it first determines its local maximum exit, then builds an optimizer only over the parameters returned by \code{model.trainable\_parameters(max\_exit)}, and runs the forward pass through \code{model.forward\_until\_exit(...)}. This means that the client never touches deeper layers outside its assigned subnet.
+
+The output of \code{train()} was also changed. Instead of returning a full model state, the client now returns only the active subnet weights, the list of covered parameter names, the number of local samples, and the assigned exit. This is what enables mask-aware aggregation on the server side.
+
+Additional analysis functions were introduced as well. The \code{evaluate()} function was changed so that each client is evaluated at its assigned exit rather than always at the deepest exit. The function \code{evaluate\_exit\_profile()} reports how the client's local accuracy changes across the exits available inside its boundary. The function \code{compute\_complexity\_profile()} estimates a client complexity score. In the current version, the final score is built mainly from two signals: local label entropy and low shallow-exit confidence. Class imbalance is also computed and stored, but at this stage it is logged as metadata rather than being directly weighted in the final score.
+
+\subsection{Changes in \code{src/server.py}}
+The main change in \code{src/server.py} is that aggregation is no longer plain FedAvg over the entire parameter set. Previously, the server averaged all parameters from all clients, which is not correct once clients train different-depth subnetworks. For example, a client that only owns the model up to exit 2 should not influence the average of parameters in block 5.
+
+To solve this, the function \code{aggregate()} was replaced with a mask-aware FedAvg procedure. In this new procedure, each parameter is averaged only across the clients that actually trained and returned that parameter. If no client covered a particular parameter in a round, the server simply keeps the old global value. This is necessary to prevent deep parameters from being diluted by clients that never updated them.
+
+Two additional evaluation functions were also added. The function \code{evaluate\_per\_exit()} reports the global model accuracy at every exit, which helps analyze how useful each depth level has become. The function \code{evaluate\_on\_clients()} evaluates each client at its assigned exit and returns per-client metrics. These additions make the new training regime observable and interpretable.
+
+\subsection{Changes in \code{data/partition.py}}
+The data partitioning logic was modified so that clients genuinely differ in data complexity. Previously, the non-IID partitioning was based only on random class shards. In the final version, three client types were introduced: \code{easy}, \code{medium}, and \code{hard}. Their role is to create structured differences in local data diversity.
+
+The meaning of these tiers is straightforward. Easy clients are biased toward fewer active classes and therefore tend to be simpler. Medium clients see a moderate range of classes. Hard clients see broader class diversity and therefore tend to require greater model capacity. The function \code{partition\_data(...)} was updated so that, under the non-IID option, it creates these tiers and returns metadata such as the tier name, preferred classes, number of samples, and class distribution. As a result, the project now uses a purposeful client-complexity design instead of a purely random label-skew setup.
+
+\subsection{Changes in \code{main.py}}
+The orchestration logic was expanded in \code{main.py}. Several new command-line arguments were added, namely \code{--allocation\_policy}, \code{--uniform\_exit}, and \code{--probe\_exit}. These arguments allow the framework to compare different policies such as \code{complexity\_deeper}, \code{inverse}, \code{uniform}, and \code{full}.
+
+More importantly, the main program now performs static train-only complexity scoring and client-to-exit assignment before federated training begins. The code computes a complexity profile for each client, ranks the clients, maps them to exits according to the selected policy, stores the assignment inside each client object, and prints an assignment table before round 1 starts. In other words, the client-to-exit mapping is no longer implicit or manually assumed; it is now an explicit step in the pipeline.
+
+The training loop was also updated. Instead of collecting full local models into \code{local\_weights}, the program now collects subnet-specific \code{client\_updates}. Aggregation is performed through \code{server.aggregate(client\_updates)}. During each round, the script now reports the assigned exit, the complexity score, the mean client accuracy, the worst client accuracy, and global per-exit diagnostics. At the end of training, the script prints a final per-client analysis, each client's exit profile, and the global accuracy of all exits.
+
+\subsection{What the System Does in Practice}
+When the system is run with six clients, the practical behavior is as follows. First, the training data are partitioned so that some clients are easy, some are medium, and some are hard. Second, a train-only complexity score is computed from each client's local data. Third, simpler clients are assigned to shallower exits and more complex clients are assigned to deeper exits. Fourth, each client trains only its own prefix subnet. Fifth, the server aggregates only the parameters that each client truly owns and updates. Finally, the global model remains complete and keeps all exits for analysis and deployment.
+
+In one sentence, the codebase was transformed from \emph{a ViT with early exits used only for inference} into \emph{a genuinely depth-heterogeneous federated learning system in which each client owns only the subnet up to its assigned early exit, and that assignment is driven by data complexity}.
+
 \section{What Is Borrowed from HASA and What Is New Here}
 To avoid over-claiming, the relationship between this framework and HASA should be stated precisely. This work is \textbf{not} a literal reimplementation of HASA. Instead, it is a \textbf{HASA-inspired adaptation} for early exits in Vision Transformers.
 
