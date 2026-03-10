@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Federated Learning + ViT Early Exit Presentation</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;800&family=JetBrains+Mono:wght@400;700&display=swap"
+        rel="stylesheet">
+    <style>
+        :root {
+            --bg-color: #030712;
+            --glass-bg: rgba(255, 255, 255, 0.03);
+            --glass-border: rgba(255, 255, 255, 0.1);
+            --primary: #6366f1;
+            --secondary: #ec4899;
+            --accent: #10b981;
+            --text-main: #f9fafb;
+            --text-muted: #9ca3af;
+        }
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background: var(--bg-color);
+            color: var(--text-main);
+            overflow: hidden;
+            background-image:
+                radial-gradient(circle at 10% 20%, rgba(99, 102, 241, 0.15) 0%, transparent 40%),
+                radial-gradient(circle at 90% 80%, rgba(236, 72, 153, 0.15) 0%, transparent 40%);
+        }
+
+        .slide {
+            height: 100vh;
+            width: 100vw;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            padding: 4rem;
+            position: absolute;
+            top: 0;
+            left: 0;
+            opacity: 0;
+            visibility: hidden;
+            transition: all 0.8s cubic-bezier(0.4, 0, 0.2, 1);
+            transform: translateY(20px);
+        }
+
+        .slide.active {
+            opacity: 1;
+            visibility: visible;
+            transform: translateY(0);
+        }
+
+        .container {
+            width: 100%;
+            max-width: 1200px;
+            background: var(--glass-bg);
+            backdrop-filter: blur(12px);
+            border: 1px solid var(--glass-border);
+            border-radius: 24px;
+            padding: 3rem;
+            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
+        }
+
+        h1 {
+            font-size: 3.5rem;
+            font-weight: 800;
+            margin-bottom: 1.5rem;
+            background: linear-gradient(to right, #818cf8, #f472b6);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        h2 {
+            font-size: 2.5rem;
+            margin-bottom: 2rem;
+            color: var(--primary);
+        }
+
+        h3 {
+            font-size: 1.5rem;
+            margin-bottom: 1rem;
+            color: var(--accent);
+        }
+
+        p {
+            font-size: 1.2rem;
+            line-height: 1.6;
+            color: var(--text-muted);
+            margin-bottom: 2rem;
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 2rem;
+            align-items: start;
+        }
+
+        code {
+            font-family: 'JetBrains Mono', monospace;
+            background: #1e293b;
+            padding: 0.2rem 0.5rem;
+            border-radius: 6px;
+            color: #fbbf24;
+        }
+
+        pre {
+            background: #0f172a;
+            padding: 1.5rem;
+            border-radius: 12px;
+            border: 1px solid var(--glass-border);
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.9rem;
+            overflow-x: auto;
+            color: #e2e8f0;
+            margin-bottom: 1rem;
+        }
+
+        .label-code {
+            color: #60a5fa;
+            font-weight: bold;
+        }
+
+        .highlight {
+            color: var(--secondary);
+            font-weight: 700;
+        }
+
+        .controls {
+            position: fixed;
+            bottom: 2rem;
+            right: 2rem;
+            display: flex;
+            gap: 1rem;
+            z-index: 100;
+        }
+
+        button {
+            background: var(--glass-bg);
+            border: 1px solid var(--glass-border);
+            color: white;
+            padding: 1rem 1.5rem;
+            border-radius: 12px;
+            cursor: pointer;
+            transition: all 0.3s;
+            backdrop-filter: blur(4px);
+        }
+
+        button:hover {
+            background: var(--primary);
+            border-color: var(--primary);
+        }
+
+        .step-id {
+            position: fixed;
+            top: 2rem;
+            right: 2rem;
+            font-size: 0.8rem;
+            color: var(--text-muted);
+        }
+
+        .diagram {
+            display: flex;
+            flex-direction: column;
+            gap: 0.5rem;
+            padding: 1rem;
+            background: rgba(0, 0, 0, 0.2);
+            border-radius: 12px;
+        }
+
+        .box {
+            padding: 0.8rem;
+            background: var(--primary);
+            border-radius: 8px;
+            text-align: center;
+            font-weight: bold;
+            font-size: 0.9rem;
+            position: relative;
+        }
+
+        .exit {
+            background: var(--secondary);
+            padding: 0.5rem;
+            border-radius: 4px;
+            font-size: 0.8rem;
+            margin-top: 0.5rem;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="step-id">Project Presentation | Sahar</div>
+
+    <!-- START SLIDE -->
+    <div class="slide active" id="slide-1">
+        <div class="container" style="text-align: center;">
+            <h1>FL + ViT Early Exit</h1>
+            <p>A Deep Dive into Architecture, Loss, and Federated Integration</p>
+            <div style="margin-top: 3rem; font-size: 0.9rem; color: var(--text-muted);">
+                Press [→] to begin your journey
+            </div>
+        </div>
+    </div>
+
+    <!-- SLIDE 2: Overall Architecture -->
+    <div class="slide" id="slide-2">
+        <div class="container">
+            <h2>1. Overall Structure</h2>
+            <div class="grid">
+                <div>
+                    <h3>Main Files</h3>
+                    <ul>
+                        <li style="margin-bottom: 1rem;"><b>main.py</b>: The orchestrator. Starts training &
+                            aggregation.</li>
+                        <li style="margin-bottom: 1rem;"><b>models/vit.py</b>: The engine. Contains Vision Transformer &
+                            Exit logic.</li>
+                        <li style="margin-bottom: 1rem;"><b>src/client.py</b>: The local brain. Trains model on client
+                            data.</li>
+                        <li style="margin-bottom: 1rem;"><b>src/server.py</b>: The global coordinator. Aggregates
+                            weights.</li>
+                    </ul>
+                </div>
+                <div>
+                    <pre><code class="label-code"># main.py line 104-105</code>
+for round_idx in range(args.rounds):
+    global_weights = server.get_weights()
+    # Federated Loop Starts...</pre>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- SLIDE 3: ViT with 6 Exits -->
+    <div class="slide" id="slide-3">
+        <div class="container">
+            <h2>2. ViT with 6 Early Exits</h2>
+            <div class="grid">
+                <div class="diagram">
+                    <div class="box">Input Images</div>
+                    <div style="text-align:center">↓</div>
+                    <div class="box">Patch Embedding</div>
+                    <div style="text-align:center">↓</div>
+                    <div class="box">Block 1 <span class="exit">→ EXIT 1</span></div>
+                    <div style="text-align:center">↓</div>
+                    <div class="box">Block 2 <span class="exit">→ EXIT 2</span></div>
+                    <div style="text-align:center">↓ (Repeat x6)</div>
+                    <div class="box">Block 6 <span class="exit">→ EXIT 6</span></div>
+                </div>
+                <div>
+                    <h3>Why 6 Exits?</h3>
+                    <p>Conventional models only predict at the <span class="highlight">very end</span>. This model adds
+                        an "Exit Head" after <b>every block</b>.</p>
+                    <pre><code class="label-code"># models/vit.py line 77</code>
+self.exit_heads = nn.ModuleList([
+    ExitHead(dim, classes) for _ in range(depth)
+])</pre>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- SLIDE 4: Real Early Exit Logic -->
+    <div class="slide" id="slide-4">
+        <div class="container">
+            <h2>3. Real Early Exit Logic</h2>
+            <div class="grid">
+                <div>
+                    <h3>Adaptive Inference</h3>
+                    <p>In <code>models/vit.py</code> (line 92), we implement <code>forward_adaptive</code>.</p>
+                    <p>When an image enters, it stops if:</p>
+                    <code
+                        style="display:block; margin: 1rem 0; color: var(--accent)">max_prob(exit_i) > EXIT_THRESHOLD (0.6)</code>
+                    <p>This allows "easy" images to skip expensive layers, saving compute!</p>
+                </div>
+                <div style="background: rgba(0,0,0,0.3); padding: 1rem; border-radius: 12px;">
+                    <h3>Execution Tracking</h3>
+                    <p>We now track exactly which layer was used:</p>
+                    <pre># New return format:
+logits, exit_index = model.forward_adaptive(x)</pre>
+                    <p style="font-size: 0.8rem; color: var(--text-muted)">Debug prints allow viewing the "Confidence"
+                        and "Finished count" in real-time.</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- SLIDE 5: EarlyExitLoss -->
+    <div class="slide" id="slide-5">
+        <div class="container">
+            <h2>4. EarlyExitLoss Explained</h2>
+            <div class="grid">
+                <div>
+                    <pre><code class="label-code"># models/vit.py line 97</code>
+self.weights = [
+    (i + 1) / sum(range(1, depth + 1)) 
+    for i in range(depth)
+]</pre>
+                    <p>We don't weigh all exits equally. Later exits contribute <span class="highlight">more</span> to
+                        the final training signal.</p>
+                </div>
+                <div>
+                    <h3>Training Objective</h3>
+                    <p>We force the model to learn to be correct <b>even in early stages</b>. This regularization makes
+                        the backbone more robust.</p>
+                    <p><code>Total Loss = Σ (w_i * loss_i)</code></p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- SLIDE 6: Client Integration -->
+    <div class="slide" id="slide-6">
+        <div class="container">
+            <h2>5. Client Integration</h2>
+            <div class="grid">
+                <div>
+                    <p>In <code>src/client.py</code> (line 52-54), the client handles the multiple outputs:</p>
+                    <pre><code class="label-code"># src/client.py</code>
+outputs = model(images)
+loss = criterion(outputs, labels)
+loss.backward()</pre>
+                </div>
+                <div>
+                    <h3>Accuracy Reporting</h3>
+                    <p>While the model uses 6 exits to learn, we usually report the performance of the <span
+                            class="highlight">final exit</span> (Exit 6) as the standard metric.</p>
+                    <pre><code class="label-code"># src/client.py line 62</code>
+_, predicted = outputs[-1].max(1)</pre>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="controls">
+        <button id="prevBtn">← Previous</button>
+        <button id="nextBtn">Next →</button>
+    </div>
+
+    <script>
+        let currentSlide = 1;
+        const totalSlides = 6;
+
+        function showSlide(n) {
+            document.querySelectorAll('.slide').forEach(s => s.classList.remove('active'));
+            document.getElementById(`slide-${n}`).classList.add('active');
+            currentSlide = n;
+        }
+
+        document.getElementById('nextBtn').addEventListener('click', () => {
+            if (currentSlide < totalSlides) showSlide(currentSlide + 1);
+        });
+
+        document.getElementById('prevBtn').addEventListener('click', () => {
+            if (currentSlide > 1) showSlide(currentSlide - 1);
+        });
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'ArrowRight') document.getElementById('nextBtn').click();
+            if (e.key === 'ArrowLeft') document.getElementById('prevBtn').click();
+        });
+    </script>
+</body>
+
+</html>

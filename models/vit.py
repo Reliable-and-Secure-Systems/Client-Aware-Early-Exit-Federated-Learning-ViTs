@@ -1,0 +1,220 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from collections import OrderedDict
+
+# ==================== CONFIG ====================
+EMBED_DIM = 192
+NUM_HEADS = 3
+MLP_RATIO = 4.0
+DROPOUT = 0.1
+PATCH_SIZE = 4
+DEPTH = 6
+EXIT_THRESHOLD = 0.6
+
+
+def drop_path(x, drop_prob: float, training: bool):
+    """Stochastic depth: zero out residual branch with prob drop_prob."""
+    if drop_prob == 0 or not training:
+        return x
+    keep = 1 - drop_prob
+    shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+    mask = x.new_empty(shape).bernoulli_(keep).div(keep)
+    return x * mask
+
+class PatchEmbedding(nn.Module):
+    def __init__(self, embed_dim=EMBED_DIM, patch_size=PATCH_SIZE):
+        super().__init__()
+        self.proj = nn.Conv2d(3, embed_dim, kernel_size=patch_size, stride=patch_size)
+        self.num_patches = (32 // patch_size) ** 2
+    def forward(self, x):
+        return self.proj(x).flatten(2).transpose(1, 2)
+
+class Attention(nn.Module):
+    def __init__(self, embed_dim=EMBED_DIM, num_heads=NUM_HEADS):
+        super().__init__()
+        self.num_heads = num_heads
+        self.qkv = nn.Linear(embed_dim, embed_dim * 3)
+        self.proj = nn.Linear(embed_dim, embed_dim)
+        self.head_dim = embed_dim // num_heads
+    def forward(self, x):
+        B, N, C = x.shape
+        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        attn = (q @ k.transpose(-2, -1)) * (self.head_dim ** -0.5)
+        attn = attn.softmax(dim=-1)
+        x = (attn @ v).transpose(1, 2).reshape(B, N, C)
+        return self.proj(x)
+
+class MLP(nn.Module):
+    def __init__(self, embed_dim=EMBED_DIM, mlp_ratio=MLP_RATIO, dropout=DROPOUT):
+        super().__init__()
+        hidden = int(embed_dim * mlp_ratio)
+        self.fc1 = nn.Linear(embed_dim, hidden)
+        self.fc2 = nn.Linear(hidden, embed_dim)
+        self.act = nn.GELU()
+        self.drop = nn.Dropout(dropout)
+    def forward(self, x):
+        return self.fc2(self.drop(self.act(self.fc1(x))))
+
+class TransformerBlock(nn.Module):
+    def __init__(self, embed_dim=EMBED_DIM, num_heads=NUM_HEADS, mlp_ratio=MLP_RATIO, dropout=DROPOUT, drop_path=0.0):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(embed_dim)
+        self.attn = Attention(embed_dim, num_heads)
+        self.norm2 = nn.LayerNorm(embed_dim)
+        self.mlp = MLP(embed_dim, mlp_ratio, dropout)
+        self.drop_path = drop_path
+    def forward(self, x):
+        x = x + drop_path(self.attn(self.norm1(x)), self.drop_path, self.training)
+        x = x + drop_path(self.mlp(self.norm2(x)), self.drop_path, self.training)
+        return x
+
+class ExitHead(nn.Module):
+    def __init__(self, embed_dim=EMBED_DIM, num_classes=10):
+        super().__init__()
+        self.head = nn.Sequential(nn.LayerNorm(embed_dim), nn.Linear(embed_dim, num_classes))
+    def forward(self, x):
+        return self.head(x[:, 0])
+
+class ViTWithExits(nn.Module):
+    def __init__(self, embed_dim=EMBED_DIM, patch_size=PATCH_SIZE, depth=DEPTH, num_heads=NUM_HEADS, num_classes=10, drop_path_rate=0.0):
+        super().__init__()
+        self.depth = depth
+        self.patch_embed = PatchEmbedding(embed_dim, patch_size)
+        num_patches = self.patch_embed.num_patches
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
+        self.pos_embed = nn.Parameter(torch.zeros(1, num_patches + 1, embed_dim))
+        dpr = [drop_path_rate * (i / max(depth - 1, 1)) for i in range(depth)]
+        self.blocks = nn.ModuleList([TransformerBlock(embed_dim, num_heads, drop_path=dpr[i]) for i in range(depth)])
+        self.exit_heads = nn.ModuleList([ExitHead(embed_dim, num_classes) for _ in range(depth)])
+        nn.init.trunc_normal_(self.cls_token, std=0.02)
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+    
+    def forward(self, x):
+        return self.forward_until_exit(x, max_exit=self.depth - 1)
+
+    def forward_until_exit(self, x, max_exit):
+        """
+        Run a prefix of the network and return logits for exits up to max_exit.
+        max_exit is zero-based and inclusive.
+        """
+        max_exit = max(0, min(max_exit, self.depth - 1))
+        B = x.shape[0]
+        x = self.patch_embed(x)
+        x = torch.cat([self.cls_token.expand(B, -1, -1), x], dim=1)
+        x = x + self.pos_embed
+
+        all_exits = []
+        for i, block in enumerate(self.blocks):
+            x = block(x)
+            all_exits.append(self.exit_heads[i](x))
+            if i >= max_exit:
+                break
+        return all_exits
+
+    def covered_parameter_names(self, max_exit):
+        """
+        Return state_dict keys that belong to the active prefix subnet.
+        """
+        max_exit = max(0, min(max_exit, self.depth - 1))
+        covered = {
+            "cls_token",
+            "pos_embed",
+        }
+
+        for key in self.state_dict().keys():
+            if key.startswith("patch_embed."):
+                covered.add(key)
+            elif key.startswith("blocks."):
+                block_idx = int(key.split(".")[1])
+                if block_idx <= max_exit:
+                    covered.add(key)
+            elif key.startswith("exit_heads."):
+                exit_idx = int(key.split(".")[1])
+                if exit_idx <= max_exit:
+                    covered.add(key)
+
+        return covered
+
+    def active_state_dict(self, max_exit):
+        covered = self.covered_parameter_names(max_exit)
+        return OrderedDict(
+            (key, value.detach().cpu().clone())
+            for key, value in self.state_dict().items()
+            if key in covered
+        )
+
+    def trainable_parameters(self, max_exit):
+        covered = self.covered_parameter_names(max_exit)
+        for name, param in self.named_parameters():
+            param.requires_grad = name in covered
+            if param.requires_grad:
+                yield param
+
+    def forward_adaptive(self, x, threshold=EXIT_THRESHOLD):
+        """
+        Adaptive inference: Stop as soon as confidence > threshold.
+        Returns: (final_logits, exit_index)
+        """
+        B = x.shape[0]
+        x = self.patch_embed(x)
+        x = torch.cat([self.cls_token.expand(B, -1, -1), x], dim=1)
+        x = x + self.pos_embed
+        
+        # To handle batching correctly, we track which ones are finished
+        finished = torch.zeros(B, dtype=torch.bool, device=x.device)
+        final_logits = torch.zeros(B, 10, device=x.device)
+        exit_indices = torch.full((B,), self.depth - 1, dtype=torch.long, device=x.device)
+        
+        for i, block in enumerate(self.blocks):
+            x = block(x)
+            logits = self.exit_heads[i](x)
+            
+            # Check confidence
+            probs = F.softmax(logits, dim=-1)
+            max_conf, _ = probs.max(dim=-1)
+            
+            # Images that are confident AND not yet finished
+            mask = (max_conf > threshold) & (~finished)
+            if mask.any():
+                final_logits[mask] = logits[mask]
+                exit_indices[mask] = i
+                finished[mask] = True
+            
+            if finished.all():
+                break
+        
+        # For those that never reached threshold, use the last exit
+        if not finished.all():
+            final_logits[~finished] = logits[~finished]
+            
+        return final_logits, exit_indices
+
+class EarlyExitLoss(nn.Module):
+    def __init__(self, depth=DEPTH):
+        super().__init__()
+        self.criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
+        self.weights = [(i + 1) / sum(range(1, depth + 1)) for i in range(depth)]
+
+    def forward(self, all_exits, labels, max_exit=None):
+        total = 0
+        soft_labels = labels.dim() == 2
+        active_exits = all_exits if max_exit is None else all_exits[: max_exit + 1]
+        active_depth = len(active_exits)
+        weights = [(i + 1) for i in range(active_depth)]
+        if active_depth:
+            weights[-1] *= 2
+        normalizer = float(sum(weights)) if weights else 1.0
+
+        for i, logits in enumerate(active_exits):
+            if soft_labels:
+                log_p = F.log_softmax(logits, dim=-1)
+                loss = -(labels * log_p).sum(dim=-1).mean()
+            else:
+                loss = self.criterion(logits, labels)
+            total += (weights[i] / normalizer) * loss
+        return total
+
+def get_vit_cifar(num_classes=10, drop_path_rate=0.0):
+    return ViTWithExits(num_classes=num_classes, drop_path_rate=drop_path_rate)
