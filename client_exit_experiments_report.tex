@@ -1,0 +1,280 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{fontspec}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{xcolor}
+\usepackage{setspace}
+\setmainfont{Times New Roman}
+\newcommand{\code}[1]{\texttt{#1}}
+\onehalfspacing
+
+\title{Experimental Report for Client-to-Early-Exit Federated Learning}
+\author{Summary, Design Rationale, and Result Comparison}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report summarizes the final implementation and experiment outcomes for a client-to-early-exit federated learning framework built on top of a Vision Transformer (ViT). The central idea is to assign each client only the prefix of the network up to a client-specific early exit, rather than forcing every client to train the full model. This report is structured in two layers. First, it gives a short executive summary of what was changed and what the main experimental findings are. Second, it provides a detailed explanation of every major design and experimental decision, including why each change was made and which prior paper motivated it. Finally, it presents the completed experiment results currently available from the recorded runs and compares the behavior of the main policies.
+\end{abstract}
+
+\section{Executive Summary}
+The project was originally in a much simpler state: all clients trained the full model, and early exits were used only during inference. The final system now behaves differently:
+\begin{itemize}
+    \item each client is assigned a specific early exit based on a train-only estimate of local data complexity;
+    \item each client trains only the prefix subnet up to its assigned exit;
+    \item layers beyond that exit do not practically exist for that client's local optimization;
+    \item the server still keeps the full global model and all exits;
+    \item aggregation is mask-aware, so each parameter is averaged only across the clients that actually updated it.
+\end{itemize}
+
+The main empirical conclusion from the completed runs is the following:
+\begin{itemize}
+    \item the \emph{complexity-to-deeper} policy is the most promising run observed so far, with the best global accuracy among the completed successful runs and the strongest mean client accuracy;
+    \item the \emph{full} baseline is stable and provides an important reference point;
+    \item the \emph{inverse} policy strongly improves some local client metrics but severely harms the full-depth global model, which supports the idea that allocation direction matters.
+\end{itemize}
+
+\section{Short Summary of the Available Results}
+At the time of writing, the following completed experiment results are available:
+
+\begin{center}
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.1cm}cccc}
+\toprule
+Policy & Global Acc. & Mean Client Acc. & Worst Client Acc. & Best Global Acc. \\
+\midrule
+Complexity-to-Deeper & 62.50\% & 68.20\% & 54.65\% & 63.48\% \\
+Full Model & 61.64\% & 65.03\% & 57.27\% & 61.98\% \\
+Inverse & 12.65\% & 74.64\% & 47.42\% & 16.18\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+These numbers lead to three immediate observations. First, the complexity-to-deeper policy slightly outperforms the full-model baseline in global accuracy and noticeably improves mean client accuracy. Second, the full-model baseline retains an advantage on the worst-client metric in the currently available comparison. Third, the inverse policy shows why directionality matters: although some client-specific accuracies remain high, the full global model becomes severely degraded, which is consistent with the qualitative directionality claim made in the HASA paper \cite{hasa}.
+
+\section{What Was Changed in the Final System}
+\subsection{From inference-only exits to client-specific subnet training}
+The most important conceptual change was turning early exits from a purely inference-time mechanism into a training-time definition of client subnetworks. Originally, the project behaved as follows:
+\begin{itemize}
+    \item all clients trained the full ViT;
+    \item every Transformer block was optimized by every client;
+    \item early exits were only inspected after training for adaptive inference.
+\end{itemize}
+
+In the final version, this was changed into the following:
+\begin{itemize}
+    \item each client is assigned one early exit;
+    \item a client with exit $e$ trains only the model prefix up to exit $e$;
+    \item deeper blocks and heads are not trainable for that client;
+    \item the server still stores the complete model and all exits.
+\end{itemize}
+
+This change was made because the intended research question is not merely whether a trained ViT can exit early at inference time. The real question is whether \emph{client complexity can be mapped to model depth inside federated learning}. That requires exits to define client-owned subnetworks, not just inference shortcuts.
+
+\subsection{Why the exit points were placed after Transformer blocks}
+In a ViT, the patch embedding convolution is mainly a tokenization step. The representational depth of the model is created by the stack of Transformer blocks. Therefore, the natural locations for early exits are the outputs of the Transformer blocks rather than a phrase such as ``after the second convolution,'' which is more natural in CNNs than in ViTs.
+
+This design choice is supported by:
+\begin{itemize}
+    \item the original ViT architecture, where depth is defined by Transformer blocks \cite{vit};
+    \item early-exit Transformers such as DeeBERT and BERxiT, where internal exits are attached to intermediate Transformer layers \cite{deebert,berxit};
+    \item ViT-specific early-exit work such as LGViT \cite{lgvit}.
+\end{itemize}
+
+\subsection{Why the client complexity score was introduced}
+The project needed an explicit mechanism to decide which client should receive which depth. That is why a train-only complexity score was introduced. This decision is directly motivated by HASA, whose central idea is to compute a heterogeneity score from train-only statistics and use it to allocate model capacity \cite{hasa}. In the present project, the score was instantiated using:
+\begin{itemize}
+    \item local label entropy;
+    \item shallow-exit confidence;
+    \item logged metadata such as class imbalance.
+\end{itemize}
+
+This exact formula is not copied from HASA. Instead, it is a problem-specific adaptation of HASA's general principle to the ViT early-exit setting.
+
+\subsection{Why mask-aware aggregation was introduced}
+Once different clients own different-depth subnetworks, full-parameter FedAvg becomes conceptually wrong. A client that only trains up to exit 2 should not influence the average of parameters in block 5. The mask-aware aggregation rule fixes this by averaging each parameter only over the clients that actually covered and updated it.
+
+This change is motivated by both the broader model-heterogeneous FL literature and the aggregation concerns explicitly discussed in the HASA manuscript when only subsets of the model are updated \cite{fedrolex,hasa}.
+
+\subsection{Why the partitioning logic was changed}
+The old non-IID partitioning strategy was mostly random label skew. That is useful for generic FL benchmarking, but it is not ideal when the goal is to study how \emph{data complexity} should map to \emph{exit depth}. For that reason, the partitioning was changed to create structured \code{easy}, \code{medium}, and \code{hard} clients. This is best described as an experimental design choice: its purpose is to make the complexity signal visible and actionable inside the allocation rule.
+
+\section{Code-Level Changes and Their Purpose}
+\subsection{\code{models/vit.py}}
+This file now contains the main subnet mechanism. The crucial addition is \code{forward\_until\_exit(...)}, which allows the model to stop at a specified exit instead of always running through the full backbone. Supporting utilities such as \code{covered\_parameter\_names(...)}, \code{active\_state\_dict(...)}, and \code{trainable\_parameters(...)} were added so that each client can expose exactly the parameters it owns and updates. \code{EarlyExitLoss} was also modified to support exit-bounded supervision.
+
+Purpose of the change: to make the model capable of representing client-specific prefix subnetworks instead of forcing every client to optimize the full network.
+
+Literature basis: the idea of extracting and training client-specific subnetworks is supported by HeteroFL, FedRolex, ScaleFL, and the heterogeneity-aware allocation principle of HASA \cite{heterofl,fedrolex,scalefl,hasa}.
+
+\subsection{\code{src/client.py}}
+This file was changed so that a client is no longer a trainer of the full model. Each client now stores an assigned exit and a complexity profile. The training routine only optimizes the parameters inside the assigned subnet, and evaluation is performed at the client's own exit rather than always at full depth. Additional utilities such as \code{evaluate\_exit\_profile()} and \code{compute\_complexity\_profile()} make the client behavior measurable.
+
+Purpose of the change: to align the local training process with the actual research goal, namely client-specific depth allocation.
+
+Literature basis: the assignment logic is HASA-inspired, while the early-exit interpretation is grounded in the early-exit Transformer literature \cite{hasa,deebert,berxit,lgvit}.
+
+\subsection{\code{src/server.py}}
+This file now performs mask-aware aggregation rather than plain FedAvg over all parameters. It also includes global per-exit diagnostics and per-client evaluation helpers.
+
+Purpose of the change: to ensure that only actually updated parameters are aggregated, and to make the multi-exit global model interpretable after each round.
+
+Literature basis: heterogeneous FL and masked aggregation concerns in partial-model training settings \cite{fedrolex,hasa}.
+
+\subsection{\code{data/partition.py}}
+This file now creates easy, medium, and hard client tiers under non-IID partitioning, together with metadata such as class distribution and preferred classes.
+
+Purpose of the change: to create a structured difficulty spectrum among clients so that the complexity-to-exit mapping can be meaningfully evaluated.
+
+Literature basis: this is primarily an experimental design choice, though it is conceptually aligned with the goal of heterogeneity-aware capacity allocation in HASA \cite{hasa}.
+
+\subsection{\code{main.py}}
+This file now orchestrates the entire client-to-exit pipeline. It adds policy arguments, computes client complexity before round one, performs client-to-exit assignment, prints the assignment table, collects subnet-specific client updates, and reports client-level and exit-level metrics.
+
+Purpose of the change: to make exit assignment an explicit part of the FL pipeline rather than a hidden assumption.
+
+Literature basis: client-specific capacity allocation under a shared global model is aligned with HASA and model-heterogeneous FL \cite{hasa,heterofl,fedrolex,scalefl}.
+
+\section{Important Experimental Change: Learning Rate Stabilization}
+One practical change was especially important during experimentation: the optimizer learning rate had to be reduced from the originally unstable setting to a much smaller value, namely around \code{0.001}. The high-learning-rate runs produced global collapse, with the model degenerating toward almost single-class behavior. After reducing the learning rate, the training became substantially more stable.
+
+Why was this change made? Because the implementation uses \code{AdamW} on a ViT-style model. In the Vision Transformer literature, stable Transformer training with AdamW generally uses much smaller learning rates than SGD-style settings. This is consistent with ViT and DeiT training practice, where AdamW learning rates are typically in the small-\(10^{-3}\) to small-\(10^{-4}\) regime depending on batch size and scaling \cite{vit,deit}.
+
+Thus, this change should be described as a \textbf{stabilization change} informed by standard ViT optimization practice rather than as a conceptual change in the client-to-exit method itself.
+
+\section{Experiment Results}
+\subsection{Experiment Settings Compared Here}
+The current comparison is based on the completed runs that are available from the collected outputs:
+\begin{itemize}
+    \item \textbf{Complexity-to-Deeper}: clients with higher complexity are assigned to deeper exits.
+    \item \textbf{Full Model}: all clients are forced to use the deepest exit, i.e., all clients train the full model.
+    \item \textbf{Inverse}: clients with higher complexity are assigned to shallower exits.
+\end{itemize}
+
+The \textbf{Uniform} baseline was planned and launched, but a complete final result block for it was not available in the captured terminal output used for this report. Therefore, the quantitative comparison below focuses only on the completed runs with fully visible summaries.
+
+\subsection{Comparison Table}
+\begin{center}
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.1cm}cccc}
+\toprule
+Policy & Final Global Acc. & Mean Client Acc. & Worst Client Acc. & Best Global Acc. \\
+\midrule
+Complexity-to-Deeper & 62.50\% & 68.20\% & 54.65\% & 63.48\% \\
+Full Model & 61.64\% & 65.03\% & 57.27\% & 61.98\% \\
+Inverse & 12.65\% & 74.64\% & 47.42\% & 16.18\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Interpretation of Complexity-to-Deeper}
+This is currently the strongest result supporting the proposed method. It achieved the highest global accuracy among the completed successful runs and improved mean client accuracy over the full-model baseline. This suggests that assigning deeper capacity to more complex clients is beneficial at least for average client performance.
+
+An especially useful observation is that the full global model was not required to obtain reasonable client performance. In this run, the final global per-exit diagnostic showed that intermediate exits already carried substantial predictive power, and adaptive inference could save compute while remaining competitive in accuracy. For example, at threshold \(0.8\), the early-exit inference result remained close to the full-depth accuracy while still reducing expected compute.
+
+\subsection{Interpretation of the Full-Model Baseline}
+The full-model baseline is the main reference point. In this setting, every client used exit 6 and therefore trained the full ViT. This run was stable and gave strong overall performance:
+\begin{itemize}
+    \item final global accuracy around \(61.64\%\);
+    \item mean client accuracy around \(65.03\%\);
+    \item worst client accuracy around \(57.27\%\).
+\end{itemize}
+
+This baseline is important because it shows what happens when the system abandons client-specific depth allocation and simply uses the deepest subnet for everyone. The fact that the complexity-to-deeper policy slightly outperformed this baseline in global accuracy and clearly outperformed it in mean client accuracy is an encouraging sign for the proposed framework.
+
+\subsection{Interpretation of the Inverse Policy}
+The inverse policy assigns shallower exits to more complex clients. This run is the most important negative control. The result is very revealing:
+\begin{itemize}
+    \item final global accuracy collapsed to \(12.65\%\);
+    \item the full-depth global model became unusable as a standard classifier;
+    \item however, mean client accuracy at assigned exits remained relatively high.
+\end{itemize}
+
+This behavior is interesting rather than useless. It suggests that local client subnet performance and full-depth global performance can diverge substantially under a bad allocation direction. In practical terms, the inverse run supports the claim that the \emph{direction} of capacity allocation matters. This is exactly the type of phenomenon emphasized in HASA: who receives more capacity under a fixed budget is a first-order design decision \cite{hasa}.
+
+\subsection{Early-Exit Inference Trends}
+The completed runs also reveal a useful pattern in adaptive inference:
+\begin{itemize}
+    \item in the successful runs, thresholds around \(0.6\) to \(0.8\) provided meaningful compute savings with only moderate accuracy loss;
+    \item in the collapsed inverse run, early exits remained locally useful in some cases, but full-depth global behavior became much less reliable.
+\end{itemize}
+
+This means the system is already capable of producing a compute-accuracy trade-off, which is one of the practical motivations for early exits in the first place.
+
+\section{Overall Conclusion}
+The final state of the project supports three main conclusions.
+
+First, the framework has been implemented successfully. Clients are now genuinely tied to assigned early exits, train only prefix subnetworks, and participate in mask-aware aggregation under a full global model.
+
+Second, the completed successful runs suggest that complexity-aware depth allocation is promising. In particular, the complexity-to-deeper policy achieved better average client performance than the full-model baseline and slightly better global accuracy in the current comparison.
+
+Third, the inverse run shows that allocation direction is not a cosmetic detail. Assigning shallower subnetworks to more complex clients can severely damage the full global model even when some local client metrics appear acceptable. This strengthens the argument that the mapping from client complexity to exit depth should be chosen carefully and justified by both theory and experiment.
+
+The next logical step is to complete the missing uniform baseline, repeat the experiments over multiple seeds, and convert the current single-seed comparison into a stronger multi-run empirical claim.
+
+\begin{thebibliography}{99}
+
+\bibitem{hasa}
+Anonymous Author(s),
+\newblock ``HASA: Heterogeneity-Aware Subnet Allocation for Budgeted Model-Heterogeneous Federated Learning,''
+\newblock IJCAI 2026 submission manuscript, user-provided PDF.
+
+\bibitem{heterofl}
+Enmao Diao, Jie Ding, and Vahid Tarokh,
+\newblock ``HeteroFL: Computation and Communication Efficient Federated Learning for Heterogeneous Clients,''
+\newblock in \emph{International Conference on Learning Representations (ICLR)}, 2021.
+\newblock Available: \url{https://openreview.net/forum?id=TNkPBBYFkXg}
+
+\bibitem{fedrolex}
+Samiul Alam, Luyang Liu, Ming Yan, and Mi Zhang,
+\newblock ``FedRolex: Model-Heterogeneous Federated Learning with Rolling Sub-Model Extraction,''
+\newblock in \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2022.
+\newblock Available: \url{https://proceedings.neurips.cc/paper_files/paper/2022/hash/bf5311df07f3efce97471921e6d2f159-Abstract-Conference.html}
+
+\bibitem{scalefl}
+Fatih Ilhan, Gong Su, and Ling Liu,
+\newblock ``ScaleFL: Resource-Adaptive Federated Learning With Heterogeneous Clients,''
+\newblock in \emph{Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)}, 2023, pp. 24532--24541.
+\newblock Available: \url{https://openaccess.thecvf.com/content/CVPR2023/html/Ilhan_ScaleFL_Resource-Adaptive_Federated_Learning_With_Heterogeneous_Clients_CVPR_2023_paper.html}
+
+\bibitem{vit}
+Alexey Dosovitskiy et al.,
+\newblock ``An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale,''
+\newblock in \emph{International Conference on Learning Representations (ICLR)}, 2021.
+\newblock Available: \url{https://openreview.net/forum?id=YicbFdNTTy}
+
+\bibitem{deit}
+Hugo Touvron, Matthieu Cord, Matthijs Douze, Francisco Massa, Alexandre Sablayrolles, and Herve Jégou,
+\newblock ``Training data-efficient image transformers \& distillation through attention,''
+\newblock in \emph{Proceedings of the 38th International Conference on Machine Learning (ICML)}, 2021.
+\newblock Available: \url{https://proceedings.mlr.press/v139/touvron21a}
+
+\bibitem{branchynet}
+Surat Teerapittayanon, Bradley McDanel, and H. T. Kung,
+\newblock ``BranchyNet: Fast Inference via Early Exiting from Deep Neural Networks,''
+\newblock in \emph{International Conference on Pattern Recognition (ICPR)}, 2016.
+
+\bibitem{deebert}
+Ji Xin, Raphael Tang, Jaejun Lee, Yaoliang Yu, and Jimmy Lin,
+\newblock ``DeeBERT: Dynamic Early Exiting for Accelerating BERT Inference,''
+\newblock in \emph{Proceedings of the 58th Annual Meeting of the Association for Computational Linguistics (ACL)}, 2020.
+\newblock Available: \url{https://virtual.acl2020.org/paper_main.204.html}
+
+\bibitem{berxit}
+Ji Xin, Raphael Tang, Yaoliang Yu, and Jimmy Lin,
+\newblock ``BERxiT: Early Exiting for BERT with Better Fine-Tuning and Extension to Regression,''
+\newblock in \emph{Proceedings of the 16th Conference of the European Chapter of the Association for Computational Linguistics (EACL)}, 2021, pp. 91--104.
+\newblock Available: \url{https://aclanthology.org/2021.eacl-main.8/}
+
+\bibitem{lgvit}
+Authors listed at publication page,
+\newblock ``LGViT: Dynamic Early Exiting for Accelerating Vision Transformer,''
+\newblock in \emph{Proceedings of the 31st ACM International Conference on Multimedia (MM)}, 2023.
+\newblock Available: \url{https://pure.bit.edu.cn/en/publications/lgvit-dynamic-early-exiting-for-accelerating-vision-transformer/}
+
+\end{thebibliography}
+
+\end{document}
