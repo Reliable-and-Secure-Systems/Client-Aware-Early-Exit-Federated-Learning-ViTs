@@ -23,26 +23,28 @@ def drop_path(x, drop_prob: float, training: bool):
     return x * mask
 
 class PatchEmbedding(nn.Module):
-    def __init__(self, embed_dim=EMBED_DIM, patch_size=PATCH_SIZE):
+    def __init__(self, embed_dim=EMBED_DIM, patch_size=PATCH_SIZE, in_channels=3):
         super().__init__()
-        self.proj = nn.Conv2d(3, embed_dim, kernel_size=patch_size, stride=patch_size)
+        self.proj = nn.Conv2d(in_channels, embed_dim, kernel_size=patch_size, stride=patch_size)
         self.num_patches = (32 // patch_size) ** 2
     def forward(self, x):
         return self.proj(x).flatten(2).transpose(1, 2)
 
 class Attention(nn.Module):
-    def __init__(self, embed_dim=EMBED_DIM, num_heads=NUM_HEADS):
+    def __init__(self, embed_dim=EMBED_DIM, num_heads=NUM_HEADS, attn_drop=0.0):
         super().__init__()
         self.num_heads = num_heads
         self.qkv = nn.Linear(embed_dim, embed_dim * 3)
         self.proj = nn.Linear(embed_dim, embed_dim)
         self.head_dim = embed_dim // num_heads
+        self.attn_drop = nn.Dropout(attn_drop)
     def forward(self, x):
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
         attn = (q @ k.transpose(-2, -1)) * (self.head_dim ** -0.5)
         attn = attn.softmax(dim=-1)
+        attn = self.attn_drop(attn)
         x = (attn @ v).transpose(1, 2).reshape(B, N, C)
         return self.proj(x)
 
@@ -58,10 +60,11 @@ class MLP(nn.Module):
         return self.fc2(self.drop(self.act(self.fc1(x))))
 
 class TransformerBlock(nn.Module):
-    def __init__(self, embed_dim=EMBED_DIM, num_heads=NUM_HEADS, mlp_ratio=MLP_RATIO, dropout=DROPOUT, drop_path=0.0):
+    def __init__(self, embed_dim=EMBED_DIM, num_heads=NUM_HEADS, mlp_ratio=MLP_RATIO,
+                 dropout=DROPOUT, drop_path=0.0, attn_drop=0.0):
         super().__init__()
         self.norm1 = nn.LayerNorm(embed_dim)
-        self.attn = Attention(embed_dim, num_heads)
+        self.attn = Attention(embed_dim, num_heads, attn_drop=attn_drop)
         self.norm2 = nn.LayerNorm(embed_dim)
         self.mlp = MLP(embed_dim, mlp_ratio, dropout)
         self.drop_path = drop_path
@@ -78,27 +81,39 @@ class ExitHead(nn.Module):
         return self.head(x[:, 0])
 
 class ViTWithExits(nn.Module):
-    def __init__(self, embed_dim=EMBED_DIM, patch_size=PATCH_SIZE, depth=DEPTH, num_heads=NUM_HEADS, num_classes=10, drop_path_rate=0.0):
+    def __init__(self, embed_dim=EMBED_DIM, patch_size=PATCH_SIZE, depth=DEPTH,
+                 num_heads=NUM_HEADS, num_classes=10, drop_path_rate=0.0, attn_drop_rate=0.0):
         super().__init__()
         self.depth = depth
-        self.patch_embed = PatchEmbedding(embed_dim, patch_size)
+        self.num_classes = num_classes
+        self.patch_embed = PatchEmbedding(embed_dim, patch_size, in_channels=3)
         num_patches = self.patch_embed.num_patches
         self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches + 1, embed_dim))
         dpr = [drop_path_rate * (i / max(depth - 1, 1)) for i in range(depth)]
-        self.blocks = nn.ModuleList([TransformerBlock(embed_dim, num_heads, drop_path=dpr[i]) for i in range(depth)])
+        self.blocks = nn.ModuleList([
+            TransformerBlock(embed_dim, num_heads, drop_path=dpr[i], attn_drop=attn_drop_rate)
+            for i in range(depth)
+        ])
         self.exit_heads = nn.ModuleList([ExitHead(embed_dim, num_classes) for _ in range(depth)])
         nn.init.trunc_normal_(self.cls_token, std=0.02)
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
-    
+        self.apply(self._init_weights)
+
+    @staticmethod
+    def _init_weights(m):
+        if isinstance(m, nn.Linear):
+            nn.init.trunc_normal_(m.weight, std=0.02)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+        elif isinstance(m, nn.LayerNorm):
+            nn.init.ones_(m.weight)
+            nn.init.zeros_(m.bias)
+
     def forward(self, x):
         return self.forward_until_exit(x, max_exit=self.depth - 1)
 
     def forward_until_exit(self, x, max_exit):
-        """
-        Run a prefix of the network and return logits for exits up to max_exit.
-        max_exit is zero-based and inclusive.
-        """
         max_exit = max(0, min(max_exit, self.depth - 1))
         B = x.shape[0]
         x = self.patch_embed(x)
@@ -114,9 +129,6 @@ class ViTWithExits(nn.Module):
         return all_exits
 
     def covered_parameter_names(self, max_exit):
-        """
-        Return state_dict keys that belong to the active prefix subnet.
-        """
         max_exit = max(0, min(max_exit, self.depth - 1))
         covered = {
             "cls_token",
@@ -153,29 +165,22 @@ class ViTWithExits(nn.Module):
                 yield param
 
     def forward_adaptive(self, x, threshold=EXIT_THRESHOLD):
-        """
-        Adaptive inference: Stop as soon as confidence > threshold.
-        Returns: (final_logits, exit_index)
-        """
         B = x.shape[0]
         x = self.patch_embed(x)
         x = torch.cat([self.cls_token.expand(B, -1, -1), x], dim=1)
         x = x + self.pos_embed
         
-        # To handle batching correctly, we track which ones are finished
         finished = torch.zeros(B, dtype=torch.bool, device=x.device)
-        final_logits = torch.zeros(B, 10, device=x.device)
+        final_logits = torch.zeros(B, self.num_classes, device=x.device)
         exit_indices = torch.full((B,), self.depth - 1, dtype=torch.long, device=x.device)
         
         for i, block in enumerate(self.blocks):
             x = block(x)
             logits = self.exit_heads[i](x)
             
-            # Check confidence
             probs = F.softmax(logits, dim=-1)
             max_conf, _ = probs.max(dim=-1)
             
-            # Images that are confident AND not yet finished
             mask = (max_conf > threshold) & (~finished)
             if mask.any():
                 final_logits[mask] = logits[mask]
@@ -185,17 +190,19 @@ class ViTWithExits(nn.Module):
             if finished.all():
                 break
         
-        # For those that never reached threshold, use the last exit
         if not finished.all():
             final_logits[~finished] = logits[~finished]
             
         return final_logits, exit_indices
 
+
 class EarlyExitLoss(nn.Module):
-    def __init__(self, depth=DEPTH):
+    def __init__(self, depth=DEPTH, distill_weight=0.0, distill_temp=3.0):
         super().__init__()
         self.criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
-        self.weights = [(i + 1) / sum(range(1, depth + 1)) for i in range(depth)]
+        self.distill_weight = distill_weight
+        self.distill_temp = distill_temp
+        self.depth = depth
 
     def forward(self, all_exits, labels, max_exit=None):
         total = 0
@@ -214,7 +221,21 @@ class EarlyExitLoss(nn.Module):
             else:
                 loss = self.criterion(logits, labels)
             total += (weights[i] / normalizer) * loss
+
+        if self.distill_weight > 0 and active_depth > 1:
+            teacher_logits = active_exits[-1].detach()
+            teacher_probs = F.softmax(teacher_logits / self.distill_temp, dim=-1)
+            distill_loss = 0.0
+            for i in range(active_depth - 1):
+                student_log_p = F.log_softmax(active_exits[i] / self.distill_temp, dim=-1)
+                kl = F.kl_div(student_log_p, teacher_probs, reduction='batchmean')
+                distill_loss += kl
+            distill_loss = distill_loss / (active_depth - 1) * (self.distill_temp ** 2)
+            total = total + self.distill_weight * distill_loss
+
         return total
 
-def get_vit_cifar(num_classes=10, drop_path_rate=0.0):
-    return ViTWithExits(num_classes=num_classes, drop_path_rate=drop_path_rate)
+
+def get_vit_cifar(num_classes=10, drop_path_rate=0.0, attn_drop_rate=0.0):
+    return ViTWithExits(num_classes=num_classes, drop_path_rate=drop_path_rate,
+                        attn_drop_rate=attn_drop_rate)

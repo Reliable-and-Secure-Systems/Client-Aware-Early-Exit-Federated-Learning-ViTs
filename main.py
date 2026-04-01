@@ -3,8 +3,9 @@ import random
 import torch
 import numpy as np
 import copy
+import json
 from tqdm import tqdm
-from data.partition import load_data, partition_data, get_class_distribution
+from data.partition import load_data, partition_data, get_class_distribution, get_dataset_config
 from src.client import Client
 from src.server import Server
 from torch.utils.data import DataLoader
@@ -12,23 +13,30 @@ from models.vit import DEPTH
 
 def get_args():
     parser = argparse.ArgumentParser(description='Federated Learning Simulation')
-    parser.add_argument('--rounds', type=int, default=20, help='Number of global communication rounds')
+
+    parser.add_argument('--dataset', type=str, default='cifar10',
+                        choices=['cifar10', 'cifar100', 'svhn', 'fmnist'],
+                        help='Dataset to use.')
+    parser.add_argument('--rounds', type=int, default=30, help='Number of global communication rounds')
     parser.add_argument('--num_users', type=int, default=6, help='Number of clients (6 recommended for 6 early exits)')
     parser.add_argument('--frac', type=float, default=1.0, help='Fraction of clients participating per round')
     parser.add_argument('--epochs', type=int, default=5, help='Local epochs per round')
     parser.add_argument('--local_bs', type=int, default=128, help='Local batch size')
-    parser.add_argument('--lr', type=float, default=0.1, help='Initial learning rate')
-    parser.add_argument('--lr_decay', type=float, default=0.98, help='Learning rate decay per round')
-    parser.add_argument('--momentum', type=float, default=0.9, help='SGD momentum')
+    parser.add_argument('--lr', type=float, default=0.001, help='Initial learning rate (AdamW)')
+    parser.add_argument('--lr_schedule', type=str, default='cosine', choices=['cosine', 'constant'],
+                        help='Per-client LR schedule within each round.')
+    parser.add_argument('--lr_decay', type=float, default=1.0, help='LR decay factor applied between rounds (1.0 = no decay; cosine handles per-round)')
+    parser.add_argument('--momentum', type=float, default=0.9, help='Optimizer momentum (unused for AdamW)')
     parser.add_argument('--weight_decay', type=float, default=5e-4, help='Weight decay')
     parser.add_argument('--iid', action='store_true', help='Default set to IID. Use --non_iid for non-IID.')
     parser.add_argument('--non_iid', action='store_false', dest='iid', help='Set to non-IID partitioning')
     parser.add_argument('--seed', type=int, default=42, help='Random seed')
     parser.add_argument('--device', type=str, default='auto', choices=['auto', 'cpu', 'cuda', 'mps'],
-                        help='Device: auto = CUDA > MPS > CPU; or force cpu/cuda/mps')
-    parser.add_argument('--mixup_alpha', type=float, default=0.2, help='Mixup alpha (0 = off). 0.2 typical for CIFAR.')
-    parser.add_argument('--drop_path', type=float, default=0.1, help='Stochastic depth / drop path rate (0 = off).')
-    parser.add_argument('--warmup_epochs', type=int, default=1, help='LR warmup epochs per client (0 = off).')
+                        help='Device: auto = CUDA > MPS > CPU')
+    parser.add_argument('--mixup_alpha', type=float, default=0.2, help='Mixup alpha (0 = off)')
+    parser.add_argument('--drop_path', type=float, default=0.1, help='Stochastic depth / drop path rate')
+    parser.add_argument('--attn_drop', type=float, default=0.0, help='Attention dropout rate')
+    parser.add_argument('--warmup_epochs', type=int, default=1, help='LR warmup epochs per client (0 = off)')
     parser.add_argument('--allocation_policy', type=str, default='complexity_deeper',
                         choices=['complexity_deeper', 'inverse', 'uniform', 'full'],
                         help='How clients are mapped to early exits.')
@@ -36,11 +44,25 @@ def get_args():
                         help='Exit used when allocation policy is uniform.')
     parser.add_argument('--probe_exit', type=int, default=2,
                         help='How many shallow exits to use when estimating client complexity.')
+
+    parser.add_argument('--use_randaugment', action='store_true', default=False,
+                        help='Use RandAugment for stronger data augmentation')
+    parser.add_argument('--distill_weight', type=float, default=0.0,
+                        help='Self-distillation weight (deeper exits teach shallower). 0 = off, try 0.1-0.3')
+    parser.add_argument('--distill_temp', type=float, default=3.0,
+                        help='Temperature for self-distillation KL divergence')
+    parser.add_argument('--fedprox_mu', type=float, default=0.0,
+                        help='FedProx proximal term weight. 0 = off (pure FedAvg), try 0.01')
+    parser.add_argument('--server_momentum', type=float, default=0.0,
+                        help='Server-side momentum (FedAvgM, EMA-style). 0 = off, try 0.5-0.7')
+
+    parser.add_argument('--save_results', type=str, default='',
+                        help='Path to save JSON results. Empty = no save.')
+
     parser.set_defaults(iid=True)
     return parser.parse_args()
 
 def set_seed(seed):
-    """Set random seed for reproducibility."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -52,7 +74,6 @@ def print_separator(char='=', length=80):
 
 def print_client_analysis(client_id, train_loss, train_acc, eval_loss, eval_acc, num_samples,
                           assigned_exit, complexity_score, class_dist=None):
-    """Print detailed analysis for a single client."""
     print(f"  ┌─ Client {client_id}")
     print(f"  │  Samples: {num_samples}")
     print(f"  │  Assigned Exit: {assigned_exit}/{DEPTH} | Complexity: {complexity_score:.4f}")
@@ -155,7 +176,6 @@ def main():
     args = get_args()
     set_seed(args.seed)
     
-    # Device: auto = CUDA > MPS > CPU (use GPU when available for scaling to 90%)
     if args.device == 'auto':
         if torch.cuda.is_available():
             device = torch.device('cuda')
@@ -165,31 +185,38 @@ def main():
             device = torch.device('cpu')
     else:
         device = torch.device(args.device)
+
+    ds_cfg = get_dataset_config(args.dataset)
+    num_classes = ds_cfg['num_classes']
+    class_names = ds_cfg['class_names']
     
     print_separator()
-    print("  FEDERATED LEARNING - CIFAR-10 EXPERIMENT")
+    print(f"  FEDERATED LEARNING - {args.dataset.upper()} EXPERIMENT")
     print_separator()
-    print(f"\nDevice: {device}  |  Number of Clients: {args.num_users}")
+    print(f"\nDevice: {device}  |  Clients: {args.num_users}  |  Classes: {num_classes}")
+    print(f"Policy: {args.allocation_policy}  |  LR: {args.lr}  |  Schedule: {args.lr_schedule}")
+    print(f"FedProx mu: {args.fedprox_mu}  |  Server Momentum: {args.server_momentum}")
+    print(f"Self-Distillation: weight={args.distill_weight}, temp={args.distill_temp}")
+    print(f"RandAugment: {args.use_randaugment}  |  Mixup: {args.mixup_alpha}  |  DropPath: {args.drop_path}")
     print()
     
-    # Load data with augmentation
-    print("Loading CIFAR-10 dataset with data augmentation...")
-    trainset, testset = load_data(use_augmentation=True)
+    print(f"Loading {args.dataset.upper()} dataset...")
+    trainset, testset = load_data(use_augmentation=True, dataset_name=args.dataset,
+                                  use_randaugment=args.use_randaugment)
     
-    # Partition data
     print(f"Partitioning data among {args.num_users} clients...")
     user_groups, partition_metadata = partition_data(
         trainset,
         args.num_users,
         iid=args.iid,
         seed=args.seed,
-        return_metadata=True
+        return_metadata=True,
+        num_classes=num_classes
     )
     
-    # Initialize Server
-    server = Server(device=device, drop_path_rate=args.drop_path)
+    server = Server(device=device, drop_path_rate=args.drop_path, num_classes=num_classes,
+                    server_momentum=args.server_momentum, attn_drop_rate=args.attn_drop)
     
-    # Initialize Clients
     clients = []
     print_separator('-')
     print("INITIALIZING CLIENTS")
@@ -201,7 +228,8 @@ def main():
             trainset,
             user_groups[i],
             device=device,
-            partition_profile=partition_metadata.get(i, {})
+            partition_profile=partition_metadata.get(i, {}),
+            num_classes=num_classes
         )
         clients.append(client)
         tier = partition_metadata.get(i, {}).get('tier', 'unknown')
@@ -209,7 +237,6 @@ def main():
     
     print()
 
-    # Static train-only complexity scoring and client-to-exit mapping
     complexity_profiles = compute_client_complexities(
         clients,
         server.get_weights(),
@@ -233,22 +260,23 @@ def main():
     print_assignment_table(clients)
     print()
     
-    # Test loader for global evaluation
     test_loader = DataLoader(testset, batch_size=128, shuffle=False)
     
-    # Training 
     print_separator()
     print("STARTING FEDERATED TRAINING")
     print_separator()
     
     current_lr = args.lr
     best_accuracy = 0.0
+    results_log = {
+        'args': vars(args),
+        'rounds': [],
+        'final': {}
+    }
     
     for round_idx in range(args.rounds):
-        # Get global weights
         global_weights = server.get_weights()
         
-        # Select participating clients
         m = max(int(args.frac * args.num_users), 1)
         idxs_users = np.random.choice(range(args.num_users), m, replace=False)
         
@@ -260,8 +288,7 @@ def main():
         print(f"  ROUND {round_idx+1}/{args.rounds} | Learning Rate: {current_lr:.6f}")
         print(f"{'='*80}")
         
-        # Client Training
-        print("\n📚 LOCAL TRAINING PHASE")
+        print("\n  LOCAL TRAINING PHASE")
         print("-" * 50)
         
         round_client_stats = {}
@@ -277,7 +304,12 @@ def main():
                 weight_decay=args.weight_decay,
                 mixup_alpha=args.mixup_alpha,
                 warmup_epochs=args.warmup_epochs,
-                drop_path_rate=args.drop_path
+                drop_path_rate=args.drop_path,
+                mu=args.fedprox_mu,
+                distill_weight=args.distill_weight,
+                distill_temp=args.distill_temp,
+                lr_schedule=args.lr_schedule,
+                attn_drop_rate=args.attn_drop
             )
             client_updates.append(copy.deepcopy(update))
             local_losses.append(loss)
@@ -291,11 +323,9 @@ def main():
                 'complexity_score': client.complexity_score
             }
         
-        # Server Aggregation
         _, coverage_stats = server.aggregate(client_updates)
         
-        # Evaluate each client on their local data using global model
-        print("\n📊 PER-CLIENT ANALYSIS (After Aggregation)")
+        print("\n  PER-CLIENT ANALYSIS (After Aggregation)")
         print("-" * 50)
         
         for idx in sorted(round_client_stats.keys()):
@@ -315,21 +345,18 @@ def main():
                 class_dist=class_dist
             )
         
-        # Global Evaluation
-        test_loss, test_acc, per_class_acc = server.evaluate(test_loader)
+        test_loss, test_acc, per_class_acc = server.evaluate(test_loader, class_names=class_names)
         
-        # Update best accuracy
         if test_acc > best_accuracy:
             best_accuracy = test_acc
         
-        # Summary Statistics
         avg_train_loss = sum(local_losses) / len(local_losses)
         avg_train_acc = sum(local_accs) / len(local_accs)
         participating_metrics = server.evaluate_on_clients([clients[idx] for idx in idxs_users])
         client_summary = summarize_client_metrics(participating_metrics)
         per_exit_metrics = server.evaluate_per_exit(test_loader)
         
-        print("\n🌍 GLOBAL MODEL EVALUATION")
+        print("\n  GLOBAL MODEL EVALUATION")
         print("-" * 50)
         print(f"  Average Training Loss: {avg_train_loss:.4f}")
         print(f"  Average Training Accuracy: {avg_train_acc:.2f}%")
@@ -343,22 +370,20 @@ def main():
         print(f"  Updated Parameter Tensors This Round: {sum(1 for c in coverage_stats.values() if c > 0)}")
         print(f"  Deep Block Coverage Entries: {len(deep_keys)}")
         
-        # Per-Class Accuracy
-        print("\n📈 PER-CLASS ACCURACY")
-        print("-" * 50)
-        for class_name, class_acc in per_class_acc.items():
-            bar = '█' * int(class_acc / 5) + '░' * (20 - int(class_acc / 5))
-            print(f"  {class_name:12s} │{bar}│ {class_acc:.1f}%")
+        if num_classes <= 20:
+            print("\n  PER-CLASS ACCURACY")
+            print("-" * 50)
+            for class_name, class_acc in per_class_acc.items():
+                bar = '█' * int(class_acc / 5) + '░' * (20 - int(class_acc / 5))
+                print(f"  {class_name:12s} │{bar}│ {class_acc:.1f}%")
 
-        print("\n🚪 GLOBAL PER-EXIT DIAGNOSTIC")
+        print("\n  GLOBAL PER-EXIT DIAGNOSTIC")
         print("-" * 50)
         for exit_idx, metrics in per_exit_metrics.items():
             print(f"  Exit {exit_idx}: Loss={metrics['loss']:.4f} | Accuracy={metrics['accuracy']:.2f}%")
         
-        # Early Exit Inference evaluation
         server.evaluate_adaptive(test_loader)
 
-        # Save round stats
         client_eval_metrics = {}
         for idx in idxs_users:
             eval_loss, eval_acc = clients[idx].evaluate(server.get_weights())
@@ -370,33 +395,43 @@ def main():
             }
         
         server.save_round_stats(round_idx, test_acc, test_loss, client_eval_metrics, per_class_acc)
+
+        results_log['rounds'].append({
+            'round': round_idx + 1,
+            'global_acc': test_acc,
+            'global_loss': test_loss,
+            'mean_client_acc': client_summary['mean_accuracy'],
+            'worst_client_acc': client_summary['worst_accuracy'],
+            'best_acc_so_far': best_accuracy,
+            'lr': current_lr,
+            'per_exit': {str(k): v for k, v in per_exit_metrics.items()},
+        })
         
-        # Learning rate decay
         current_lr *= args.lr_decay
     
-    # Final Summary
+    # ─── Final Summary ───
     print("\n")
     print_separator('=')
     print("  TRAINING COMPLETE - FINAL SUMMARY")
     print_separator('=')
     
-    final_loss, final_acc, final_per_class = server.evaluate(test_loader)
+    final_loss, final_acc, final_per_class = server.evaluate(test_loader, class_names=class_names)
     final_client_metrics = server.evaluate_on_clients(clients)
     final_client_summary = summarize_client_metrics(final_client_metrics)
     final_per_exit = server.evaluate_per_exit(test_loader)
     
-    print(f"\n🎯 Final Global Test Accuracy (All {DEPTH} Layers): {final_acc:.2f}%")
-    print(f"📉 Final Global Test Loss: {final_loss:.4f}")
-    print(f"📊 Final Mean Client Accuracy (@assigned exits): {final_client_summary['mean_accuracy']:.2f}%")
-    print(f"📉 Final Worst Client Accuracy (@assigned exits): {final_client_summary['worst_accuracy']:.2f}%")
-    print(f"🏆 Best Accuracy Achieved: {best_accuracy:.2f}%")
+    print(f"\n  Final Global Test Accuracy (All {DEPTH} Layers): {final_acc:.2f}%")
+    print(f"  Final Global Test Loss: {final_loss:.4f}")
+    print(f"  Final Mean Client Accuracy (@assigned exits): {final_client_summary['mean_accuracy']:.2f}%")
+    print(f"  Final Worst Client Accuracy (@assigned exits): {final_client_summary['worst_accuracy']:.2f}%")
+    print(f"  Best Accuracy Achieved: {best_accuracy:.2f}%")
 
-    print("\n🚪 EARLY EXIT INFERENCE COMPARISON")
+    print("\n  EARLY EXIT INFERENCE COMPARISON")
     print("-" * 50)
     for thresh in [0.5, 0.6, 0.7, 0.8, 0.9]:
         server.evaluate_adaptive(test_loader, threshold=thresh)
     
-    print("\n📊 FINAL PER-CLIENT ANALYSIS")
+    print("\n  FINAL PER-CLIENT ANALYSIS")
     print("-" * 50)
     
     for client in clients:
@@ -420,29 +455,46 @@ def main():
         print(f"│  Class Distribution: {class_dist}")
         print(f"└{'─' * 50}")
     
-    print("\n🚪 FINAL GLOBAL PER-EXIT DIAGNOSTIC")
+    print("\n  FINAL GLOBAL PER-EXIT DIAGNOSTIC")
     print("-" * 50)
     for exit_idx, metrics in final_per_exit.items():
         print(f"  Exit {exit_idx}: Loss={metrics['loss']:.4f} | Accuracy={metrics['accuracy']:.2f}%")
 
-    print("\n📈 FINAL PER-CLASS ACCURACY")
-    print("-" * 50)
-    for class_name, class_acc in final_per_class.items():
-        bar = '█' * int(class_acc / 5) + '░' * (20 - int(class_acc / 5))
-        status = "✓" if class_acc >= 90 else "○"
-        print(f"  {status} {class_name:12s} │{bar}│ {class_acc:.1f}%")
+    if num_classes <= 20:
+        print("\n  FINAL PER-CLASS ACCURACY")
+        print("-" * 50)
+        for class_name, class_acc in final_per_class.items():
+            bar = '█' * int(class_acc / 5) + '░' * (20 - int(class_acc / 5))
+            status = "+" if class_acc >= 90 else " "
+            print(f"  {status} {class_name:12s} │{bar}│ {class_acc:.1f}%")
     
-    # Final status
     print("\n")
+    print(f"  Final accuracy: {final_acc:.2f}% (Best: {best_accuracy:.2f}%)")
     if final_acc >= 90:
-        print("✅ SUCCESS: Achieved 90%+ accuracy!")
+        print("  SUCCESS: Achieved 90%+ accuracy!")
     else:
-        print(f"⚠️  Current accuracy: {final_acc:.2f}% (Target: 90%+)")
-        print("    Suggestions:")
-        print("    - Increase --rounds (try 100)")
+        print("  Suggestions:")
+        print("    - Increase --rounds (try 50-100)")
         print("    - Increase --epochs (try 10)")
-        print("    - Adjust --lr (try 0.05 or 0.2)")
+        print("    - Try --use_randaugment for stronger augmentation")
+        print("    - Try --distill_weight 0.5 for self-distillation")
+        print("    - Try --fedprox_mu 0.01 for non-IID stability")
+        print("    - Try --server_momentum 0.9 for FedAvgM")
     
+    results_log['final'] = {
+        'global_accuracy': final_acc,
+        'global_loss': final_loss,
+        'best_accuracy': best_accuracy,
+        'mean_client_accuracy': final_client_summary['mean_accuracy'],
+        'worst_client_accuracy': final_client_summary['worst_accuracy'],
+        'per_exit': {str(k): v for k, v in final_per_exit.items()},
+    }
+
+    if args.save_results:
+        with open(args.save_results, 'w') as f:
+            json.dump(results_log, f, indent=2, default=str)
+        print(f"\n  Results saved to {args.save_results}")
+
     print_separator()
 
 if __name__ == '__main__':

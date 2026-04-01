@@ -9,51 +9,151 @@ CLIENT_TIERS = (
     ("hard", 10, 1.2),
 )
 
-def load_data(root='./data', use_augmentation=True):
-    """
-    Load CIFAR-10 data with proper augmentation for better accuracy.
-    Data augmentation is critical for achieving 90%+ accuracy.
-    """
+DATASET_CONFIGS = {
+    'cifar10': {
+        'num_classes': 10,
+        'img_size': 32,
+        'channels': 3,
+        'mean': (0.4914, 0.4822, 0.4465),
+        'std': (0.2470, 0.2435, 0.2616),
+        'class_names': ['airplane', 'automobile', 'bird', 'cat', 'deer',
+                        'dog', 'frog', 'horse', 'ship', 'truck'],
+    },
+    'cifar100': {
+        'num_classes': 100,
+        'img_size': 32,
+        'channels': 3,
+        'mean': (0.5071, 0.4867, 0.4408),
+        'std': (0.2675, 0.2565, 0.2761),
+        'class_names': None,  # too many to list inline
+    },
+    'svhn': {
+        'num_classes': 10,
+        'img_size': 32,
+        'channels': 3,
+        'mean': (0.4377, 0.4438, 0.4728),
+        'std': (0.1980, 0.2010, 0.1970),
+        'class_names': [str(i) for i in range(10)],
+    },
+    'fmnist': {
+        'num_classes': 10,
+        'img_size': 32,
+        'channels': 1,
+        'mean': (0.2860,),
+        'std': (0.3530,),
+        'class_names': ['t-shirt', 'trouser', 'pullover', 'dress', 'coat',
+                        'sandal', 'shirt', 'sneaker', 'bag', 'ankle_boot'],
+    },
+}
+
+CIFAR100_TIERS = (
+    ("easy", 10, 0.35),
+    ("medium", 40, 0.8),
+    ("hard", 100, 1.2),
+)
+
+
+def get_dataset_config(dataset_name):
+    name = dataset_name.lower()
+    if name not in DATASET_CONFIGS:
+        raise ValueError(f"Unknown dataset '{dataset_name}'. Choose from: {list(DATASET_CONFIGS.keys())}")
+    return DATASET_CONFIGS[name]
+
+
+def _build_augmentation(dataset_name, use_augmentation, use_randaugment):
+    cfg = get_dataset_config(dataset_name)
+    mean = cfg['mean']
+    std = cfg['std']
+    channels = cfg['channels']
+
+    base = []
+
+    if channels == 1:
+        base.append(transforms.Resize(32))
+        base.append(transforms.Grayscale(num_output_channels=3))
+
+    if use_augmentation:
+        base.append(transforms.RandomCrop(32, padding=4))
+        base.append(transforms.RandomHorizontalFlip())
+        if use_randaugment:
+            base.append(transforms.RandAugment(num_ops=2, magnitude=9))
+        base.append(transforms.ToTensor())
+        if channels == 1:
+            base.append(transforms.Normalize((mean[0],) * 3, (std[0],) * 3))
+        else:
+            base.append(transforms.Normalize(mean, std))
+        base.append(transforms.RandomErasing(p=0.25, scale=(0.02, 0.20)))
+    else:
+        base.append(transforms.ToTensor())
+        if channels == 1:
+            base.append(transforms.Normalize((mean[0],) * 3, (std[0],) * 3))
+        else:
+            base.append(transforms.Normalize(mean, std))
+
+    return transforms.Compose(base)
+
+
+def _build_test_transform(dataset_name):
+    cfg = get_dataset_config(dataset_name)
+    mean = cfg['mean']
+    std = cfg['std']
+    channels = cfg['channels']
+
+    base = []
+    if channels == 1:
+        base.append(transforms.Resize(32))
+        base.append(transforms.Grayscale(num_output_channels=3))
+
+    base.append(transforms.ToTensor())
+    if channels == 1:
+        base.append(transforms.Normalize((mean[0],) * 3, (std[0],) * 3))
+    else:
+        base.append(transforms.Normalize(mean, std))
+
+    return transforms.Compose(base)
+
+
+def load_data(root='./data', use_augmentation=True, dataset_name='cifar10', use_randaugment=False):
     if not os.path.exists(root):
         os.makedirs(root)
 
-    # CIFAR-10 normalization values (mean and std per channel)
-    cifar10_mean = (0.4914, 0.4822, 0.4465)
-    cifar10_std = (0.2470, 0.2435, 0.2616)
+    train_transform = _build_augmentation(dataset_name, use_augmentation, use_randaugment)
+    test_transform = _build_test_transform(dataset_name)
 
-    if use_augmentation:
-        # Training transform with augmentation
-        train_transform = transforms.Compose([
-            transforms.RandomCrop(32, padding=4),
-            transforms.RandomHorizontalFlip(),
-            transforms.ToTensor(),
-            transforms.Normalize(cifar10_mean, cifar10_std)
-        ])
+    name = dataset_name.lower()
+    if name == 'cifar10':
+        trainset = datasets.CIFAR10(root=root, train=True, download=True, transform=train_transform)
+        testset = datasets.CIFAR10(root=root, train=False, download=True, transform=test_transform)
+    elif name == 'cifar100':
+        trainset = datasets.CIFAR100(root=root, train=True, download=True, transform=train_transform)
+        testset = datasets.CIFAR100(root=root, train=False, download=True, transform=test_transform)
+    elif name == 'svhn':
+        trainset = datasets.SVHN(root=root, split='train', download=True, transform=train_transform)
+        testset = datasets.SVHN(root=root, split='test', download=True, transform=test_transform)
+        trainset.targets = trainset.labels.tolist()
+    elif name == 'fmnist':
+        trainset = datasets.FashionMNIST(root=root, train=True, download=True, transform=train_transform)
+        testset = datasets.FashionMNIST(root=root, train=False, download=True, transform=test_transform)
+        trainset.targets = trainset.targets.tolist()
+        testset.targets = testset.targets.tolist()
     else:
-        train_transform = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Normalize(cifar10_mean, cifar10_std)
-        ])
+        raise ValueError(f"Unknown dataset '{dataset_name}'")
 
-    # Test transform (no augmentation)
-    test_transform = transforms.Compose([
-        transforms.ToTensor(),
-        transforms.Normalize(cifar10_mean, cifar10_std)
-    ])
-
-    trainset = datasets.CIFAR10(root=root, train=True, download=True, transform=train_transform)
-    testset = datasets.CIFAR10(root=root, train=False, download=True, transform=test_transform)
     return trainset, testset
 
-def _assign_client_tier(client_id):
-    return CLIENT_TIERS[client_id % len(CLIENT_TIERS)]
+
+def _assign_client_tier(client_id, num_classes=10):
+    tiers = CIFAR100_TIERS if num_classes > 10 else CLIENT_TIERS
+    return tiers[client_id % len(tiers)]
+
 
 def _build_tiered_preferences(num_clients, num_classes, rng):
     preferences = np.zeros((num_clients, num_classes), dtype=np.float64)
     metadata = {}
 
     for client_id in range(num_clients):
-        tier_name, active_class_count, alpha = _assign_client_tier(client_id)
+        tier_name, active_class_count, alpha = _assign_client_tier(client_id, num_classes)
+        active_class_count = min(active_class_count, num_classes)
         active_classes = rng.choice(num_classes, size=active_class_count, replace=False)
         tier_weights = rng.dirichlet(np.full(active_class_count, alpha))
         preferences[client_id, active_classes] = tier_weights
@@ -65,11 +165,8 @@ def _build_tiered_preferences(num_clients, num_classes, rng):
 
     return preferences, metadata
 
-def partition_data(dataset, num_clients, iid=True, seed=42, return_metadata=False):
-    """
-    Partition the dataset into num_clients subsets.
-    Returns a dictionary mapping client_id -> list of indices.
-    """
+
+def partition_data(dataset, num_clients, iid=True, seed=42, return_metadata=False, num_classes=10):
     np.random.seed(seed)
     rng = np.random.default_rng(seed)
     num_items = len(dataset)
@@ -80,15 +177,12 @@ def partition_data(dataset, num_clients, iid=True, seed=42, return_metadata=Fals
 
     if iid:
         rng.shuffle(indices)
-        # Split into equal chunks
         client_chunks = np.array_split(indices, num_clients)
         for i, chunk in enumerate(client_chunks):
             client_dict[i] = chunk.tolist()
-            metadata[i] = {'tier': 'iid', 'preferred_classes': list(range(10))}
+            metadata[i] = {'tier': 'iid', 'preferred_classes': list(range(num_classes))}
     else:
-        # Tiered non-IID partition: easy/medium/hard clients observe increasingly diverse class mixtures.
         targets = np.array(dataset.targets)
-        num_classes = 10
         preferences, metadata = _build_tiered_preferences(num_clients, num_classes, rng)
 
         class_indices = {c: np.where(targets == c)[0] for c in range(num_classes)}
@@ -127,18 +221,21 @@ def partition_data(dataset, num_clients, iid=True, seed=42, return_metadata=Fals
         return client_dict, metadata
     return client_dict
 
+
 def get_class_distribution(dataset, indices):
-    """Get the class distribution for a client's data subset."""
     targets = np.array(dataset.targets)
     client_targets = targets[indices]
     unique, counts = np.unique(client_targets, return_counts=True)
     return dict(zip(unique.tolist(), counts.tolist()))
 
+
 if __name__ == '__main__':
-    print("Testing data partition...")
-    train, test = load_data()
-    partitions = partition_data(train, 5, iid=True)
-    print(f"IID Partition: {len(partitions)} clients, {len(partitions[0])} samples each.")
-    
-    partitions_non_iid = partition_data(train, 5, iid=False)
-    print(f"Non-IID Partition: {len(partitions_non_iid)} clients, {len(partitions_non_iid[0])} samples each.")
+    for ds_name in ['cifar10', 'cifar100', 'svhn', 'fmnist']:
+        print(f"\nTesting {ds_name} partition...")
+        cfg = get_dataset_config(ds_name)
+        train, test = load_data(dataset_name=ds_name)
+        print(f"  Train: {len(train)} | Test: {len(test)} | Classes: {cfg['num_classes']}")
+        partitions = partition_data(train, 6, iid=True, num_classes=cfg['num_classes'])
+        print(f"  IID: {len(partitions)} clients, {len(partitions[0])} samples first client")
+        partitions_noniid = partition_data(train, 6, iid=False, num_classes=cfg['num_classes'])
+        print(f"  Non-IID: {len(partitions_noniid)} clients, {len(partitions_noniid[0])} samples first client")

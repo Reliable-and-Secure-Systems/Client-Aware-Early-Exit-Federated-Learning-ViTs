@@ -4,21 +4,22 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader, Subset
 import numpy as np
+import math
 from models.vit import get_vit_cifar, EarlyExitLoss, DEPTH
 
 class Client:
-    def __init__(self, client_id, dataset, indices, device='cpu', partition_profile=None):
+    def __init__(self, client_id, dataset, indices, device='cpu', partition_profile=None, num_classes=10):
         self.client_id = client_id
         self.dataset = Subset(dataset, indices)
         self.device = device
         self.num_samples = len(indices)
         self.indices = indices
         self.partition_profile = partition_profile or {}
+        self.num_classes = num_classes
         self.assigned_exit = DEPTH
         self.complexity_score = 0.0
         self.complexity_breakdown = {}
         
-        # Store training history
         self.train_loss_history = []
         self.train_acc_history = []
 
@@ -30,34 +31,37 @@ class Client:
     def get_assigned_exit_idx(self):
         return max(0, self.assigned_exit - 1)
         
-    def train(self, global_weights, epochs=1, batch_size=32, lr=0.01, momentum=0.9, weight_decay=5e-4, mixup_alpha=0.0, warmup_epochs=0, drop_path_rate=0.0):
-        """
-        Train the model locally on client data.
-        mixup_alpha: Beta param for mixup (0 = off). warmup_epochs: LR warmup (0 = off).
-        """
-        model = get_vit_cifar(drop_path_rate=drop_path_rate).to(self.device).train()
+    def train(self, global_weights, epochs=1, batch_size=32, lr=0.01, momentum=0.9,
+              weight_decay=5e-4, mixup_alpha=0.0, warmup_epochs=0, drop_path_rate=0.0,
+              mu=0.0, distill_weight=0.0, distill_temp=3.0, lr_schedule='cosine',
+              attn_drop_rate=0.0):
+        model = get_vit_cifar(num_classes=self.num_classes, drop_path_rate=drop_path_rate,
+                              attn_drop_rate=attn_drop_rate).to(self.device).train()
         model.load_state_dict(global_weights)
         max_exit = self.get_assigned_exit_idx()
 
-        optimizer = optim.AdamW(
-            list(model.trainable_parameters(max_exit)),
-            lr=lr,
-            weight_decay=weight_decay
-        )
-        criterion = EarlyExitLoss().to(self.device)
+        trainable_params = list(model.trainable_parameters(max_exit))
+        optimizer = optim.AdamW(trainable_params, lr=lr, weight_decay=weight_decay)
+
         trainloader = DataLoader(self.dataset, batch_size=batch_size, shuffle=True)
+        total_steps = epochs * len(trainloader)
+        step = 0
+
+        criterion = EarlyExitLoss(
+            distill_weight=distill_weight,
+            distill_temp=distill_temp,
+        ).to(self.device)
+
+        global_params = None
+        if mu > 0:
+            global_params = {name: p.clone().detach() for name, p in model.named_parameters()
+                            if p.requires_grad}
 
         epoch_loss = []
         epoch_acc = []
         use_mixup = mixup_alpha > 0
 
         for epoch in range(epochs):
-            # LR warmup
-            if warmup_epochs > 0 and epoch < warmup_epochs:
-                scale = (epoch + 1) / warmup_epochs
-                for g in optimizer.param_groups:
-                    g['lr'] = lr * scale
-
             batch_loss = []
             correct = 0
             total = 0
@@ -65,12 +69,19 @@ class Client:
             for images, labels in trainloader:
                 images, labels = images.to(self.device), labels.to(self.device)
 
+                current_lr = self._get_lr(lr, step, total_steps, warmup_epochs * len(trainloader),
+                                          lr_schedule)
+                for g in optimizer.param_groups:
+                    g['lr'] = current_lr
+                step += 1
+
                 if use_mixup:
                     lam = np.random.beta(mixup_alpha, mixup_alpha)
                     idx = torch.randperm(images.size(0), device=images.device)
                     mixed_x = lam * images + (1 - lam) * images[idx]
                     y1, y2 = labels, labels[idx]
-                    soft_labels = lam * F.one_hot(y1, 10).float() + (1 - lam) * F.one_hot(y2, 10).float()
+                    soft_labels = (lam * F.one_hot(y1, self.num_classes).float()
+                                   + (1 - lam) * F.one_hot(y2, self.num_classes).float())
                     optimizer.zero_grad()
                     outputs = model.forward_until_exit(mixed_x, max_exit=max_exit)
                     loss = criterion(outputs, soft_labels, max_exit=max_exit)
@@ -79,8 +90,15 @@ class Client:
                     outputs = model.forward_until_exit(images, max_exit=max_exit)
                     loss = criterion(outputs, labels, max_exit=max_exit)
 
+                if mu > 0 and global_params is not None:
+                    prox = 0.0
+                    for name, param in model.named_parameters():
+                        if param.requires_grad and name in global_params:
+                            prox += ((param - global_params[name]) ** 2).sum()
+                    loss = loss + (mu / 2.0) * prox
+
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
                 optimizer.step()
 
                 batch_loss.append(loss.item())
@@ -97,7 +115,6 @@ class Client:
         avg_loss = sum(epoch_loss) / len(epoch_loss)
         avg_acc = sum(epoch_acc) / len(epoch_acc)
         
-        # Store history
         self.train_loss_history.append(avg_loss)
         self.train_acc_history.append(avg_acc)
 
@@ -109,11 +126,17 @@ class Client:
             'assigned_exit': self.assigned_exit
         }, avg_loss, avg_acc
 
+    @staticmethod
+    def _get_lr(base_lr, step, total_steps, warmup_steps, schedule):
+        if step < warmup_steps and warmup_steps > 0:
+            return base_lr * (step + 1) / warmup_steps
+        if schedule == 'cosine':
+            progress = (step - warmup_steps) / max(total_steps - warmup_steps, 1)
+            return base_lr * 0.5 * (1 + math.cos(math.pi * progress))
+        return base_lr
+
     def evaluate(self, global_weights, batch_size=64, exit_override=None):
-        """
-        Evaluate the global model on this client's local data at the assigned exit.
-        """
-        model = get_vit_cifar().to(self.device)
+        model = get_vit_cifar(num_classes=self.num_classes).to(self.device)
         model.load_state_dict(global_weights)
         model.eval()
         max_exit = max(0, min((exit_override or self.assigned_exit) - 1, DEPTH - 1))
@@ -138,9 +161,6 @@ class Client:
                 _, predicted = final_logits.max(1)
                 total += labels.size(0)
                 correct += predicted.eq(labels).sum().item()
-                
-                # Optional: log avg exit (0 to 5)
-                # avg_exit = exit_indices.float().mean().item() + 1
         
         accuracy = 100.0 * correct / total if total > 0 else 0
         avg_loss = total_loss / total if total > 0 else 0
@@ -148,10 +168,7 @@ class Client:
         return avg_loss, accuracy
 
     def evaluate_exit_profile(self, global_weights, batch_size=64):
-        """
-        Evaluate accuracy at every available exit up to the assigned boundary.
-        """
-        model = get_vit_cifar().to(self.device)
+        model = get_vit_cifar(num_classes=self.num_classes).to(self.device)
         model.load_state_dict(global_weights)
         model.eval()
         max_exit = self.get_assigned_exit_idx()
@@ -178,18 +195,15 @@ class Client:
         }
 
     def compute_complexity_profile(self, global_weights, probe_exit=2, batch_size=64):
-        """
-        Estimate train-only client complexity using label entropy and shallow-exit confidence.
-        Higher entropy and lower confidence imply higher complexity.
-        """
         label_dist = self.get_class_distribution(self.dataset.dataset)
         counts = np.array(list(label_dist.values()), dtype=np.float64)
         probs = counts / counts.sum() if counts.sum() > 0 else np.array([1.0])
         entropy = float(-(probs * np.log(probs + 1e-12)).sum())
-        normalized_entropy = float(entropy / np.log(10)) if counts.sum() > 0 else 0.0
+        max_entropy = np.log(self.num_classes)
+        normalized_entropy = float(entropy / max_entropy) if max_entropy > 0 else 0.0
         imbalance = float(1.0 - probs.min() / (probs.max() + 1e-12)) if len(probs) > 0 else 0.0
 
-        model = get_vit_cifar().to(self.device)
+        model = get_vit_cifar(num_classes=self.num_classes).to(self.device)
         model.load_state_dict(global_weights)
         model.eval()
 
@@ -203,9 +217,9 @@ class Client:
                 images = images.to(self.device)
                 outputs = model.forward_until_exit(images, max_exit=probe_exit - 1)
                 for logits in outputs:
-                    probs = F.softmax(logits, dim=-1)
-                    confidence_sum += probs.max(dim=-1).values.sum().item()
-                    confidence_count += probs.size(0)
+                    probs_tensor = F.softmax(logits, dim=-1)
+                    confidence_sum += probs_tensor.max(dim=-1).values.sum().item()
+                    confidence_count += probs_tensor.size(0)
 
         mean_confidence = confidence_sum / confidence_count if confidence_count > 0 else 0.0
         score = 0.65 * normalized_entropy + 0.35 * (1.0 - mean_confidence)
@@ -220,7 +234,6 @@ class Client:
         }
 
     def get_class_distribution(self, full_dataset):
-        """Get the class distribution for this client's data."""
         import numpy as np
         targets = np.array(full_dataset.targets)
         client_targets = targets[self.indices]
@@ -228,7 +241,6 @@ class Client:
         return dict(zip(unique.tolist(), counts.tolist()))
 
     def get_stats(self):
-        """Get client statistics."""
         return {
             'client_id': self.client_id,
             'num_samples': self.num_samples,

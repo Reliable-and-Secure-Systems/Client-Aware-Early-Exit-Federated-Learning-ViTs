@@ -17,6 +17,15 @@ This is inspired by:
 - `HeteroFL`, `FedRolex`, and `ScaleFL` for model-heterogeneous federated learning
 - `DeeBERT`, `BERxiT`, and `LGViT` for early exiting in Transformer-based models
 
+## Supported Datasets
+
+| Dataset | Classes | Train | Test | Resolution | Domain |
+|---------|---------|-------|------|------------|--------|
+| `cifar10` | 10 | 50,000 | 10,000 | 32×32 | Natural images |
+| `cifar100` | 100 | 50,000 | 10,000 | 32×32 | Fine-grained natural images |
+| `svhn` | 10 | 73,257 | 26,032 | 32×32 | Street-view digits |
+| `fmnist` | 10 | 60,000 | 10,000 | 28×28 | Grayscale fashion items |
+
 ## Repository Structure
 
 - `main.py`: main training and experiment entry point
@@ -25,9 +34,7 @@ This is inspired by:
 - `src/server.py`: server-side aggregation and evaluation logic
 - `data/partition.py`: data loading and client partition generation
 - `client_exit_framework_report.tex`: framework and design rationale report
-- `client_exit_framework_report.pdf`: compiled framework report
 - `client_exit_experiments_report.tex`: experiment and comparison report
-- `client_exit_experiments_report.pdf`: compiled experiment report
 
 ## Environment Setup
 
@@ -45,39 +52,77 @@ Or run the project directly with:
 ./venv/bin/python main.py --help
 ```
 
-## Main Experiment Policies
-
-The implementation currently supports these allocation policies:
+## Allocation Policies
 
 - `complexity_deeper`: clients with higher complexity are assigned to deeper exits
 - `inverse`: clients with higher complexity are assigned to shallower exits
 - `uniform`: all clients are assigned the same exit
 - `full`: all clients train the deepest exit, i.e. the full model
 
+## Training Enhancements
+
+| Feature | Flag | Description |
+|---------|------|-------------|
+| Cosine LR Schedule | `--lr_schedule cosine` | Per-client cosine annealing (default) |
+| RandAugment | `--use_randaugment` | Stronger data augmentation |
+| Self-Distillation | `--distill_weight 0.5` | Deeper exits teach shallower exits |
+| Server Momentum | `--server_momentum 0.9` | FedAvgM-style momentum |
+| FedProx | `--fedprox_mu 0.01` | Proximal regularization for non-IID |
+| Attention Dropout | `--attn_drop 0.1` | Regularization in attention layers |
+
 ## Example Commands
 
-Run the main complexity-aware policy:
+Run the enhanced complexity-aware policy on CIFAR-10:
 
 ```bash
-./venv/bin/python main.py --non_iid --num_users 6 --allocation_policy complexity_deeper --lr 0.001 --seed 42
+python main.py --dataset cifar10 --non_iid --num_users 6 \
+    --allocation_policy complexity_deeper --lr 0.001 --rounds 30 \
+    --use_randaugment --distill_weight 0.5 --server_momentum 0.9 \
+    --save_results results_cifar10_complexity.json
 ```
 
-Run the uniform baseline:
+Run on CIFAR-100:
 
 ```bash
-./venv/bin/python main.py --non_iid --num_users 6 --allocation_policy uniform --uniform_exit 3 --lr 0.001 --seed 42
+python main.py --dataset cifar100 --non_iid --num_users 6 \
+    --allocation_policy complexity_deeper --lr 0.001 --rounds 50 \
+    --use_randaugment --distill_weight 0.5 --server_momentum 0.9 \
+    --save_results results_cifar100_complexity.json
 ```
 
-Run the inverse baseline:
+Run on SVHN:
 
 ```bash
-./venv/bin/python main.py --non_iid --num_users 6 --allocation_policy inverse --lr 0.001 --seed 42
+python main.py --dataset svhn --non_iid --num_users 6 \
+    --allocation_policy complexity_deeper --lr 0.001 --rounds 30 \
+    --use_randaugment --distill_weight 0.3 --server_momentum 0.9 \
+    --save_results results_svhn_complexity.json
 ```
 
-Run the full-model baseline:
+Run on Fashion-MNIST:
 
 ```bash
-./venv/bin/python main.py --non_iid --num_users 6 --allocation_policy full --lr 0.001 --seed 42
+python main.py --dataset fmnist --non_iid --num_users 6 \
+    --allocation_policy complexity_deeper --lr 0.001 --rounds 20 \
+    --distill_weight 0.3 --server_momentum 0.9 \
+    --save_results results_fmnist_complexity.json
+```
+
+Run with FedProx (add to any command):
+
+```bash
+python main.py --dataset cifar10 --non_iid --num_users 6 \
+    --allocation_policy complexity_deeper --lr 0.001 --rounds 30 \
+    --fedprox_mu 0.01 --server_momentum 0.9 \
+    --save_results results_cifar10_fedprox.json
+```
+
+Full-model baseline:
+
+```bash
+python main.py --dataset cifar10 --non_iid --num_users 6 \
+    --allocation_policy full --lr 0.001 --rounds 30 \
+    --save_results results_cifar10_full.json
 ```
 
 ## Key Outputs
@@ -90,6 +135,9 @@ During training, the script reports:
 - mean and worst client accuracy at assigned exits
 - global per-exit diagnostics
 - adaptive early-exit inference statistics
+- per-class accuracy (for datasets with ≤ 20 classes)
+
+Results can be saved to JSON for comparison using `--save_results`.
 
 ## Reports
 
@@ -98,15 +146,9 @@ Two reports are included in this repository:
 - `client_exit_framework_report.pdf`: explains the framework, design choices, and code changes
 - `client_exit_experiments_report.pdf`: summarizes the completed runs and compares the available policies
 
-Open a PDF from terminal with:
-
-```bash
-open client_exit_framework_report.pdf
-open client_exit_experiments_report.pdf
-```
-
 ## Notes
 
-- The CIFAR-10 downloaded dataset and the local `venv/` are excluded from version control.
-- Stable runs required using a smaller learning rate with `AdamW` than the earlier unstable setup.
-- The current reports summarize the completed runs that were available from captured outputs at the time they were written.
+- The downloaded datasets and the local `venv/` are excluded from version control.
+- Stable runs require using `--lr 0.001` with AdamW (this is now the default).
+- For CIFAR-100, non-IID tiers are scaled (easy: 10 classes, medium: 40, hard: 100).
+- Fashion-MNIST images are resized to 32×32 and replicated to 3 channels for ViT compatibility.

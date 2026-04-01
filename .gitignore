@@ -6,6 +6,13 @@ __pycache__/
 # Downloaded datasets and archives
 data/cifar-10-batches-py/
 data/cifar-10-python.tar.gz
+data/cifar-100-python/
+data/cifar-100-python.tar.gz
+data/train_32x32.mat
+data/test_32x32.mat
+data/extra_32x32.mat
+data/FashionMNIST/
+data/*.gz
 
 # LaTeX build artifacts
 *.aux

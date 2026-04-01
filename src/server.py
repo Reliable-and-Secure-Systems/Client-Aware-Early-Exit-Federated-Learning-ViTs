@@ -3,26 +3,25 @@ import copy
 from models.vit import get_vit_cifar, EXIT_THRESHOLD, DEPTH
 
 class Server:
-    def __init__(self, device='cpu', drop_path_rate=0.0):
-        # Initialize the global model with the specified drop path rate
-        self.global_model = get_vit_cifar(drop_path_rate=drop_path_rate).to(device)
+    def __init__(self, device='cpu', drop_path_rate=0.0, num_classes=10, server_momentum=0.0,
+                 attn_drop_rate=0.0):
+        self.global_model = get_vit_cifar(num_classes=num_classes, drop_path_rate=drop_path_rate,
+                                          attn_drop_rate=attn_drop_rate).to(device)
         self.device = device
+        self.num_classes = num_classes
         self.round_history = []
+        self.server_momentum = server_momentum
+        self.momentum_buffer = None
 
     def get_weights(self):
-        """Return the current global model weights."""
         return self.global_model.state_dict()
 
     def aggregate(self, client_updates):
-        """
-        Perform mask-aware FedAvg over only the parameters covered by each client subnet.
-        """
         if not client_updates:
             return self.get_weights(), {}
 
         total_samples = sum(update['num_samples'] for update in client_updates)
         current_weights = self.global_model.state_dict()
-        avg_weights = copy.deepcopy(current_weights)
         weighted_sums = {
             key: torch.zeros_like(value, dtype=torch.float32)
             for key, value in current_weights.items()
@@ -37,17 +36,38 @@ class Server:
                 total_ratios[key] += ratio
                 contributor_counts[key] += 1
 
+        avg_weights = copy.deepcopy(current_weights)
         for key, current_value in current_weights.items():
             if total_ratios[key] > 0:
                 avg_weights[key] = (weighted_sums[key] / total_ratios[key]).to(dtype=current_value.dtype)
             else:
                 avg_weights[key] = current_value
 
+        if self.server_momentum > 0:
+            beta = self.server_momentum
+            if self.momentum_buffer is None:
+                self.momentum_buffer = {}
+                for key in current_weights:
+                    delta = avg_weights[key].float() - current_weights[key].float()
+                    self.momentum_buffer[key] = delta
+            else:
+                for key in current_weights:
+                    if total_ratios[key] > 0:
+                        delta = avg_weights[key].float() - current_weights[key].float()
+                        self.momentum_buffer[key] = beta * self.momentum_buffer[key] + (1 - beta) * delta
+                    else:
+                        self.momentum_buffer[key] = beta * self.momentum_buffer[key]
+
+            final_weights = copy.deepcopy(current_weights)
+            for key in current_weights:
+                final_weights[key] = (current_weights[key].float() + self.momentum_buffer[key]).to(
+                    dtype=current_weights[key].dtype)
+            avg_weights = final_weights
+
         self.global_model.load_state_dict(avg_weights)
         return avg_weights, contributor_counts
 
-    def evaluate(self, testloader):
-        """Evaluate the global model at the deepest exit on the hold-out test set."""
+    def evaluate(self, testloader, class_names=None):
         self.global_model.eval()
         criterion = torch.nn.CrossEntropyLoss()
         
@@ -55,9 +75,8 @@ class Server:
         correct = 0
         total = 0
         
-        # Per-class accuracy tracking
-        class_correct = [0] * 10
-        class_total = [0] * 10
+        class_correct = [0] * self.num_classes
+        class_total = [0] * self.num_classes
         
         with torch.no_grad():
             for images, labels in testloader:
@@ -73,7 +92,6 @@ class Server:
                 total += labels.size(0)
                 correct += predicted.eq(labels).sum().item()
                 
-                # Track per-class accuracy
                 for i in range(labels.size(0)):
                     label = labels[i].item()
                     class_total[label] += 1
@@ -83,20 +101,19 @@ class Server:
         avg_loss = total_loss / len(testloader) if len(testloader) > 0 else 0
         accuracy = 100.0 * correct / total if total > 0 else 0
         
-        # Calculate per-class accuracy
+        if class_names is None:
+            class_names = [str(i) for i in range(self.num_classes)]
         per_class_acc = {}
-        class_names = ['airplane', 'automobile', 'bird', 'cat', 'deer', 
-                       'dog', 'frog', 'horse', 'ship', 'truck']
-        for i in range(10):
+        for i in range(self.num_classes):
+            name = class_names[i] if i < len(class_names) else str(i)
             if class_total[i] > 0:
-                per_class_acc[class_names[i]] = 100.0 * class_correct[i] / class_total[i]
+                per_class_acc[name] = 100.0 * class_correct[i] / class_total[i]
             else:
-                per_class_acc[class_names[i]] = 0.0
+                per_class_acc[name] = 0.0
         
         return avg_loss, accuracy, per_class_acc
 
     def evaluate_per_exit(self, testloader):
-        """Evaluate the shared global model at every exit depth."""
         self.global_model.eval()
         totals = [{'correct': 0, 'loss': 0.0} for _ in range(DEPTH)]
         total = 0
@@ -125,7 +142,6 @@ class Server:
         }
 
     def evaluate_adaptive(self, testloader, threshold=EXIT_THRESHOLD):
-        """Evaluate using adaptive early exit — images exit as soon as confidence > threshold."""
         self.global_model.eval()
         criterion = torch.nn.CrossEntropyLoss()
 
@@ -133,14 +149,14 @@ class Server:
         correct = 0
         total = 0
 
-        class_correct = [0] * 10
-        class_total = [0] * 10
+        class_correct = [0] * self.num_classes
+        class_total = [0] * self.num_classes
         exit_counts = [0] * DEPTH
 
         with torch.no_grad():
             for images, labels in testloader:
                 images, labels = images.to(self.device), labels.to(self.device)
-#for early exit in inference
+
                 final_logits, exit_indices = self.global_model.forward_adaptive(images, threshold=threshold)
 
                 loss = criterion(final_logits, labels)
@@ -162,13 +178,11 @@ class Server:
         accuracy = 100.0 * correct / total if total > 0 else 0
 
         per_class_acc = {}
-        class_names = ['airplane', 'automobile', 'bird', 'cat', 'deer',
-                       'dog', 'frog', 'horse', 'ship', 'truck']
-        for i in range(10):
+        for i in range(self.num_classes):
             if class_total[i] > 0:
-                per_class_acc[class_names[i]] = 100.0 * class_correct[i] / class_total[i]
+                per_class_acc[str(i)] = 100.0 * class_correct[i] / class_total[i]
             else:
-                per_class_acc[class_names[i]] = 0.0
+                per_class_acc[str(i)] = 0.0
 
         avg_exit = sum(i * c for i, c in enumerate(exit_counts)) / total if total > 0 else (DEPTH - 1)
         layers_saved = (1 - (avg_exit + 1) / DEPTH) * 100
@@ -184,10 +198,6 @@ class Server:
         return avg_loss, accuracy, per_class_acc, exit_counts
 
     def evaluate_on_clients(self, clients):
-        """
-        Evaluate the global model on each client's local data.
-        Returns a dict with per-client metrics.
-        """
         global_weights = self.get_weights()
         client_metrics = {}
         
@@ -203,7 +213,6 @@ class Server:
         return client_metrics
 
     def save_round_stats(self, round_idx, global_acc, global_loss, client_metrics, per_class_acc):
-        """Save statistics for this round."""
         self.round_history.append({
             'round': round_idx,
             'global_accuracy': global_acc,
