@@ -546,6 +546,112 @@ CIFAR-100 & 50 & 42.00\% & 62.55\% & 17.95\% & E4 \\
 
 The next logical steps are to: (1) compare the complexity-to-deeper, full, uniform, and inverse policies on each of the four datasets; (2) repeat experiments with multiple random seeds for statistical significance; and (3) investigate adaptive minimum exit depth based on label-space complexity to address the CIFAR-100 bottleneck.
 
+\section{Comparison with HASA (Subnetwork Paper)}
+
+This section provides a structured comparison between our client-to-early-exit framework and the HASA paper (Heterogeneity-Aware Subnet Allocation) \cite{hasa}, which addresses a related but distinct problem in model-heterogeneous federated learning.
+
+\subsection{Relationship Overview}
+
+Both works share the same high-level research question: \emph{can client-specific model capacity be allocated based on data heterogeneity to improve federated learning performance?} However, the two approaches differ fundamentally in \textbf{how} model capacity is varied and in the architecture, domain, and evaluation protocol.
+
+\subsection{Key Differences}
+
+\begin{center}
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}p{5.5cm}>{\raggedright\arraybackslash}p{5.5cm}}
+\toprule
+\textbf{Dimension} & \textbf{HASA (Subnetwork Paper)} & \textbf{Our Work (This Project)} \\
+\midrule
+Capacity axis & \textbf{Width}: fraction of hidden units per layer (slimmable networks) & \textbf{Depth}: number of Transformer blocks (early-exit prefix subnets) \\
+\midrule
+Architecture & Slimmable LSTM (NLP), Slimmable CNN (CIFAR-10 cross-domain) & Vision Transformer (ViT) with 6 early exits \\
+\midrule
+Primary domain & Next-word prediction on article titles (7 NLP clients) & Image classification (CIFAR-10, CIFAR-100, SVHN, Fashion-MNIST; 6 clients each) \\
+\midrule
+Heterogeneity score & Jensen--Shannon divergence between local and global token distributions (NLP); mean pixel std (images) & Label entropy + shallow-exit confidence + class imbalance metadata \\
+\midrule
+Budget formulation & Formal fixed size-weighted compute budget $B = \sum (n_i/N) r_i$; all policies matched & Implicit: shallower clients train fewer blocks (natural compute savings), no explicit budget constraint \\
+\midrule
+Aggregation & Original FedAvg (full tensor) or selective aggregation for partial-training baselines & Mask-aware aggregation: each parameter averaged only over clients that updated it \\
+\midrule
+Training enhancements & Standard FedAvg with Adam, no additional FL-specific enhancements & Cosine LR, self-distillation, EMA server momentum, FedProx, RandAugment \\
+\midrule
+Inference benefit & Per-client subnet at assigned width (no adaptive inference) & Adaptive early-exit inference with confidence thresholds (compute--accuracy trade-off at test time) \\
+\midrule
+Scale of improvement & +0.50 pp mean accuracy over uniform (13.82\% $\to$ 14.32\% on NLP benchmark) & +11.55 pp global accuracy over baseline (62.50\% $\to$ 74.05\% on CIFAR-10) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Shared Principles}
+
+Despite these differences, the two approaches share several core principles:
+
+\begin{enumerate}
+    \item \textbf{Heterogeneity-aware allocation}: Both reject uniform model allocation and instead assign more model capacity to clients whose data is more heterogeneous or complex.
+    \item \textbf{Train-only scoring}: Both compute the client heterogeneity/complexity score from training data only, without requiring access to test data or global labels.
+    \item \textbf{Direction matters}: Both demonstrate through ablation that \emph{reversing} the allocation direction (giving less capacity to more heterogeneous clients) degrades performance. In HASA, the inverse policy drops mean accuracy from 14.32\% to 12.67\%. In our framework, the inverse policy collapses global accuracy to 12.65\% on CIFAR-10.
+    \item \textbf{Mask-aware aggregation}: Both recognize that when clients train different sub-models, na\"ive parameter averaging is inappropriate. HASA uses selective aggregation for partial-training baselines; our framework uses mask-aware averaging across all configurations.
+\end{enumerate}
+
+\subsection{Complementary Contributions}
+
+The two works are \textbf{complementary rather than competing}:
+
+\begin{itemize}
+    \item \textbf{Width vs.\ depth}: HASA varies the number of hidden units per layer (horizontal slicing), while our work varies the number of layers (vertical slicing through early exits). These are orthogonal capacity dimensions. In principle, both could be combined: a client could be assigned both a depth (which exit to use) and a width (how many units per block), creating a two-dimensional capacity allocation space.
+    \item \textbf{Architecture coverage}: HASA validates on LSTM and CNN architectures; our work validates on Vision Transformers. Together, they provide evidence that heterogeneity-aware allocation generalizes across architectures.
+    \item \textbf{Domain coverage}: HASA's primary results are on NLP (next-word prediction); ours are on image classification across four benchmarks. The cross-domain coverage strengthens the general claim.
+    \item \textbf{Inference-time benefits}: Our early-exit framework provides an additional advantage that width-based approaches do not: adaptive inference at test time, where easy samples can exit early and save compute. HASA's width-based subnets provide compute savings during training but do not offer adaptive inference at deployment.
+\end{itemize}
+
+\subsection{What HASA Does That We Do Not (Yet)}
+
+Several aspects of HASA represent best practices that our framework has not yet adopted:
+
+\begin{itemize}
+    \item \textbf{Formal budget constraint}: HASA enforces a fixed compute budget so that all policies are compared under the same total training cost. Our framework does not currently enforce an explicit budget, making it harder to claim that improvements are not simply due to clients training more parameters. Adopting a budget-matched comparison protocol would strengthen our experimental claims.
+    \item \textbf{Multi-seed evaluation}: HASA reports results across 10 matched seeds with paired statistical tests ($p$-values, Cohen's $d$). Our current experiments use a single seed per dataset. Running multiple seeds would improve statistical rigor.
+    \item \textbf{Baseline comparison breadth}: HASA compares against HeteroFL-style, FedDropout-style, and FedRolex-style baselines under matched budgets. Our comparisons are currently limited to our own policy variants (complexity-to-deeper, full, inverse). Adding external baseline comparisons would contextualize the results better.
+    \item \textbf{Score-alignment analysis}: HASA explicitly demonstrates that the effectiveness of the allocation depends on how well the heterogeneity score aligns with clients' actual need for capacity. Their CIFAR-10 cross-domain study shows that when the score is misaligned, the preferred direction reverses. We have not yet performed this type of score-sensitivity analysis.
+\end{itemize}
+
+\subsection{What We Do That HASA Does Not}
+
+Conversely, our framework contributes capabilities beyond HASA's scope:
+
+\begin{itemize}
+    \item \textbf{Depth-based sub-models}: Early exits create a natural hierarchy of model depths, where each prefix is a complete, independently usable model. This is architecturally simpler than width slicing, which requires slimmable network support.
+    \item \textbf{Adaptive inference}: Confidence-based early exit at test time enables a continuous compute--accuracy trade-off that width-based approaches do not provide. On CIFAR-10, threshold 0.8 saves 38.1\% of compute with only 2.16\% accuracy loss.
+    \item \textbf{Self-distillation}: Knowledge transfer from deeper to shallower exits improves intermediate exit quality, which is specific to the depth-based early-exit paradigm.
+    \item \textbf{Multi-dataset benchmarking}: Results on four diverse image-classification benchmarks (CIFAR-10, CIFAR-100, SVHN, Fashion-MNIST) versus HASA's one primary NLP benchmark and one cross-domain image study.
+    \item \textbf{Training enhancements}: Integration of modern FL training techniques (cosine LR, EMA server momentum, FedProx, RandAugment) into the heterogeneous training pipeline, with documentation of hyperparameter sensitivity and the over-regularization failure mode.
+\end{itemize}
+
+\subsection{Summary of Comparison}
+
+\begin{center}
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.5cm}cc}
+\toprule
+\textbf{Property} & \textbf{HASA} & \textbf{Ours} \\
+\midrule
+Width-based sub-models & \checkmark & -- \\
+Depth-based sub-models (early exits) & -- & \checkmark \\
+Formal compute budget & \checkmark & -- \\
+Adaptive inference at test time & -- & \checkmark \\
+Self-distillation between exits & -- & \checkmark \\
+Multi-seed statistical tests & \checkmark & -- \\
+Direction ablation (inverse) & \checkmark & \checkmark \\
+Mask-aware aggregation & \checkmark & \checkmark \\
+Multiple vision benchmarks & -- & \checkmark \\
+NLP benchmark & \checkmark & -- \\
+Training enhancements (FedProx, etc.) & -- & \checkmark \\
+Score-alignment analysis & \checkmark & -- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The central takeaway is that our work extends the heterogeneity-aware allocation principle from HASA along the \textbf{depth dimension} using Vision Transformers with early exits, while HASA explores it along the \textbf{width dimension} using slimmable networks. Both confirm that allocation direction matters and that matching model capacity to client complexity improves federated learning performance. The natural next step would be to combine both dimensions---assigning each client both a depth and a width---and to adopt HASA's budget-matched and multi-seed evaluation protocol for stronger experimental claims.
+
 \begin{thebibliography}{99}
 
 \bibitem{hasa}
