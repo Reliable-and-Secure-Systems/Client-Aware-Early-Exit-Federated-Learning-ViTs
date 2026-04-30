@@ -39,7 +39,8 @@ def get_args():
     parser.add_argument('--warmup_epochs', type=int, default=1, help='LR warmup epochs per client (0 = off)')
     parser.add_argument('--allocation_policy', type=str, default='complexity_deeper',
                         choices=['complexity_deeper', 'inverse', 'uniform', 'full'],
-                        help='How clients are mapped to early exits.')
+                        help='Exit placement: complexity_deeper/inverse = requirement-aware (data metrics + '
+                             'requirements); uniform/full = fixed exit for all clients.')
     parser.add_argument('--uniform_exit', type=int, default=3,
                         help='Exit used when allocation policy is uniform.')
     parser.add_argument('--probe_exit', type=int, default=2,
@@ -70,6 +71,35 @@ def set_seed(seed):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def build_client_requirements(client_id, num_classes):
+    profiles = [
+        {
+            "target_accuracy": 80.0,
+            "latency_budget_ms": 25.0,
+            "hardware_score": 0.3,
+            "throughput_priority": 0.8,
+            "task_num_classes": 2,
+        },
+        {
+            "target_accuracy": 85.0,
+            "latency_budget_ms": 40.0,
+            "hardware_score": 0.5,
+            "throughput_priority": 0.6,
+            "task_num_classes": 5,
+        },
+        {
+            "target_accuracy": 90.0,
+            "latency_budget_ms": 70.0,
+            "hardware_score": 0.9,
+            "throughput_priority": 0.3,
+            "task_num_classes": num_classes,
+        },
+    ]
+
+    return profiles[client_id % len(profiles)]
+
 
 def print_separator(char='=', length=80):
     print(char * length)
@@ -147,20 +177,57 @@ def assign_client_exits(clients, complexity_profiles, policy, uniform_exit):
 
     return assignments
 
+
+def assign_client_exits_by_requirements(clients, global_weights, policy='complexity_deeper', uniform_exit=3):
+    assignments = {}
+    assignment_details = {}
+    uniform_exit = max(1, min(int(uniform_exit), DEPTH))
+
+    if policy == 'uniform':
+        for client in clients:
+            assignments[client.client_id] = uniform_exit
+            assignment_details[client.client_id] = {
+                "selected_exit": uniform_exit,
+                "policy": "uniform",
+            }
+        return assignments, assignment_details
+
+    if policy == 'full':
+        for client in clients:
+            assignments[client.client_id] = DEPTH
+            assignment_details[client.client_id] = {
+                "selected_exit": DEPTH,
+                "policy": "full",
+            }
+        return assignments, assignment_details
+
+    for client in clients:
+        selected_exit, details = client.find_min_exit_for_requirements(global_weights)
+        assignments[client.client_id] = selected_exit
+        assignment_details[client.client_id] = details
+
+    return assignments, assignment_details
+
+
 def print_assignment_table(clients):
     print_separator('-')
-    print("CLIENT-TO-EXIT ASSIGNMENT")
+    print("CLIENT REQUIREMENT-AWARE EXIT ASSIGNMENT")
     print_separator('-')
-    print("  Client | Tier   | Samples | Entropy | Confidence | Score  | Exit")
-    print("  " + "-" * 63)
+    print("  Client | Samples | TargetAcc | Latency | HW   | Entropy | Conf. | Score  | Exit")
+    print("  " + "-" * 88)
+
     for client in sorted(clients, key=lambda c: c.client_id):
         stats = client.complexity_breakdown
+        req = client.get_requirement_profile()
+
         print(
             f"  {client.client_id:6d} | "
-            f"{stats.get('partition_tier', 'n/a')[:6]:6s} | "
             f"{client.num_samples:7d} | "
+            f"{req.get('target_accuracy', 0.0):9.1f} | "
+            f"{req.get('latency_budget_ms', 0.0):7.1f} | "
+            f"{req.get('hardware_score', 0.0):4.2f} | "
             f"{stats.get('label_entropy', 0.0):7.4f} | "
-            f"{stats.get('mean_shallow_confidence', 0.0):10.4f} | "
+            f"{stats.get('mean_shallow_confidence', 0.0):5.3f} | "
             f"{client.complexity_score:6.4f} | "
             f"{client.assigned_exit:4d}"
         )
@@ -231,7 +298,8 @@ def main():
             user_groups[i],
             device=device,
             partition_profile=partition_metadata.get(i, {}),
-            num_classes=num_classes
+            num_classes=num_classes,
+            requirements=build_client_requirements(i, num_classes),
         )
         clients.append(client)
         tier = partition_metadata.get(i, {}).get('tier', 'unknown')
@@ -244,15 +312,23 @@ def main():
         server.get_weights(),
         probe_exit=args.probe_exit
     )
-    exit_assignments = assign_client_exits(
+    exit_assignments, requirement_assignment_details = assign_client_exits_by_requirements(
         clients,
-        complexity_profiles,
+        server.get_weights(),
         policy=args.allocation_policy,
-        uniform_exit=args.uniform_exit
+        uniform_exit=args.uniform_exit,
     )
 
     for client in clients:
-        profile = next(profile for profile in complexity_profiles if profile['client_id'] == client.client_id)
+        profile = next(
+            profile for profile in complexity_profiles
+            if profile['client_id'] == client.client_id
+        )
+
+        requirement_details = requirement_assignment_details.get(client.client_id, {})
+        profile["requirements"] = client.get_requirement_profile()
+        profile["requirement_assignment"] = requirement_details
+
         client.set_assignment(
             assigned_exit=exit_assignments[client.client_id],
             complexity_score=profile['complexity_score'],
@@ -334,13 +410,17 @@ def main():
             complexity_profiles = compute_client_complexities(
                 clients, server.get_weights(), probe_exit=args.probe_exit
             )
-            exit_assignments = assign_client_exits(
-                clients, complexity_profiles,
+            exit_assignments, requirement_assignment_details = assign_client_exits_by_requirements(
+                clients,
+                server.get_weights(),
                 policy=args.allocation_policy,
-                uniform_exit=args.uniform_exit
+                uniform_exit=args.uniform_exit,
             )
             for client in clients:
                 profile = next(p for p in complexity_profiles if p['client_id'] == client.client_id)
+                requirement_details = requirement_assignment_details.get(client.client_id, {})
+                profile["requirements"] = client.get_requirement_profile()
+                profile["requirement_assignment"] = requirement_details
                 client.set_assignment(
                     assigned_exit=exit_assignments[client.client_id],
                     complexity_score=profile['complexity_score'],

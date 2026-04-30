@@ -8,7 +8,16 @@ import math
 from models.vit import get_vit_cifar, EarlyExitLoss, DEPTH
 
 class Client:
-    def __init__(self, client_id, dataset, indices, device='cpu', partition_profile=None, num_classes=10):
+    def __init__(
+        self,
+        client_id,
+        dataset,
+        indices,
+        device='cpu',
+        partition_profile=None,
+        num_classes=10,
+        requirements=None,
+    ):
         self.client_id = client_id
         self.dataset = Subset(dataset, indices)
         self.device = device
@@ -16,10 +25,19 @@ class Client:
         self.indices = indices
         self.partition_profile = partition_profile or {}
         self.num_classes = num_classes
+
+        self.requirements = requirements or {
+            "target_accuracy": 80.0,
+            "latency_budget_ms": 50.0,
+            "hardware_score": 0.5,
+            "throughput_priority": 0.5,
+            "task_num_classes": num_classes,
+        }
+
         self.assigned_exit = DEPTH
         self.complexity_score = 0.0
         self.complexity_breakdown = {}
-        
+
         self.train_loss_history = []
         self.train_acc_history = []
 
@@ -27,6 +45,80 @@ class Client:
         self.assigned_exit = int(assigned_exit)
         self.complexity_score = float(complexity_score)
         self.complexity_breakdown = complexity_breakdown or {}
+
+    def get_requirement_profile(self):
+        return {
+            "target_accuracy": self.requirements.get("target_accuracy", 80.0),
+            "latency_budget_ms": self.requirements.get("latency_budget_ms", 50.0),
+            "hardware_score": self.requirements.get("hardware_score", 0.5),
+            "throughput_priority": self.requirements.get("throughput_priority", 0.5),
+            "task_num_classes": self.requirements.get("task_num_classes", self.num_classes),
+        }
+
+    def find_min_exit_for_requirements(
+        self,
+        global_weights,
+        target_accuracy=None,
+        latency_budget_ms=None,
+        exit_latency_ms=None,
+        batch_size=64,
+    ):
+        requirements = self.get_requirement_profile()
+
+        target_accuracy = (
+            target_accuracy
+            if target_accuracy is not None
+            else requirements["target_accuracy"]
+        )
+
+        latency_budget_ms = (
+            latency_budget_ms
+            if latency_budget_ms is not None
+            else requirements["latency_budget_ms"]
+        )
+
+        if exit_latency_ms is None:
+            exit_latency_ms = {
+                1: 10.0,
+                2: 20.0,
+                3: 30.0,
+                4: 40.0,
+                5: 50.0,
+                6: 60.0,
+            }
+
+        exit_profile = self.evaluate_exit_profile(
+            global_weights,
+            batch_size=batch_size,
+        )
+
+        feasible_exits = []
+
+        for exit_idx in range(1, DEPTH + 1):
+            acc = exit_profile.get(exit_idx, 0.0)
+            latency = exit_latency_ms.get(exit_idx, float("inf"))
+
+            if acc >= target_accuracy and latency <= latency_budget_ms:
+                feasible_exits.append(exit_idx)
+
+        if feasible_exits:
+            selected_exit = min(feasible_exits)
+        else:
+            selected_exit = max(
+                range(1, DEPTH + 1),
+                key=lambda e: (
+                    exit_profile.get(e, 0.0)
+                    - max(0.0, exit_latency_ms.get(e, 0.0) - latency_budget_ms)
+                ),
+            )
+
+        return selected_exit, {
+            "exit_accuracy_profile": exit_profile,
+            "target_accuracy": target_accuracy,
+            "latency_budget_ms": latency_budget_ms,
+            "exit_latency_ms": exit_latency_ms,
+            "selected_exit": selected_exit,
+        }
 
     def get_assigned_exit_idx(self):
         return max(0, self.assigned_exit - 1)
@@ -167,11 +259,15 @@ class Client:
         
         return avg_loss, accuracy
 
-    def evaluate_exit_profile(self, global_weights, batch_size=64):
+    def evaluate_exit_profile(self, global_weights, batch_size=64, max_exit_idx=None):
+        """Profile accuracy at each early exit. Default: all exits (needed for requirement-based assignment)."""
         model = get_vit_cifar(num_classes=self.num_classes).to(self.device)
         model.load_state_dict(global_weights)
         model.eval()
-        max_exit = self.get_assigned_exit_idx()
+        if max_exit_idx is None:
+            max_exit = DEPTH - 1
+        else:
+            max_exit = max(0, min(int(max_exit_idx), DEPTH - 1))
         dataloader = DataLoader(self.dataset, batch_size=batch_size, shuffle=False)
 
         correct = [0] * (max_exit + 1)
