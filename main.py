@@ -56,6 +56,8 @@ def get_args():
     parser.add_argument('--server_momentum', type=float, default=0.0,
                         help='Server-side momentum (FedAvgM, EMA-style). 0 = off, try 0.5-0.7')
 
+    parser.add_argument('--reassign_interval', type=int, default=10,
+                        help='Re-compute client complexities and reassign exits every N rounds. 0 = disabled.')
     parser.add_argument('--save_results', type=str, default='',
                         help='Path to save JSON results. Empty = no save.')
 
@@ -324,7 +326,28 @@ def main():
             }
         
         _, coverage_stats = server.aggregate(client_updates)
-        
+
+        if (args.reassign_interval > 0
+                and (round_idx + 1) % args.reassign_interval == 0
+                and round_idx < args.rounds - 1):
+            print(f"\n  [Dynamic Re-assignment] Round {round_idx+1}: re-computing client complexities...")
+            complexity_profiles = compute_client_complexities(
+                clients, server.get_weights(), probe_exit=args.probe_exit
+            )
+            exit_assignments = assign_client_exits(
+                clients, complexity_profiles,
+                policy=args.allocation_policy,
+                uniform_exit=args.uniform_exit
+            )
+            for client in clients:
+                profile = next(p for p in complexity_profiles if p['client_id'] == client.client_id)
+                client.set_assignment(
+                    assigned_exit=exit_assignments[client.client_id],
+                    complexity_score=profile['complexity_score'],
+                    complexity_breakdown=profile
+                )
+            print_assignment_table(clients)
+
         print("\n  PER-CLIENT ANALYSIS (After Aggregation)")
         print("-" * 50)
         

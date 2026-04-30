@@ -4,8 +4,8 @@ import torch.nn.functional as F
 from collections import OrderedDict
 
 # ==================== CONFIG ====================
-EMBED_DIM = 192
-NUM_HEADS = 3
+EMBED_DIM = 256 # 256 is the default increaase the accuracy
+NUM_HEADS = 4
 MLP_RATIO = 4.0
 DROPOUT = 0.1
 PATCH_SIZE = 4
@@ -76,9 +76,13 @@ class TransformerBlock(nn.Module):
 class ExitHead(nn.Module):
     def __init__(self, embed_dim=EMBED_DIM, num_classes=10):
         super().__init__()
-        self.head = nn.Sequential(nn.LayerNorm(embed_dim), nn.Linear(embed_dim, num_classes))
+        self.norm = nn.LayerNorm(embed_dim)
+        self.head = nn.Linear(embed_dim, num_classes)
+
     def forward(self, x):
-        return self.head(x[:, 0])
+        cls = x[:, 0] # CLS token 
+        gap = x[:, 1:].mean(dim=1) # Global average of patch tokens
+        return self.head(self.norm((cls + gap) * 0.5)) # Blend CLS token with global average of patch tokens for richer representation
 
 class ViTWithExits(nn.Module):
     def __init__(self, embed_dim=EMBED_DIM, patch_size=PATCH_SIZE, depth=DEPTH,
