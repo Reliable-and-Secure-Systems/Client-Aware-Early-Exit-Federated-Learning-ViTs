@@ -71,13 +71,23 @@ class Client:
             else requirements["target_accuracy"]
         )
 
-        latency_budget_ms = (
+        base_latency_budget_ms = (
             latency_budget_ms
             if latency_budget_ms is not None
             else requirements["latency_budget_ms"]
         )
 
+        hw = float(np.clip(requirements.get("hardware_score", 0.5), 0.0, 1.0))
+        tp = float(np.clip(requirements.get("throughput_priority", 0.5), 0.0, 1.0))
+
+        # Deepest exit index this client is assumed to afford (proof-of-concept cap).
+        max_exit_hw = max(1, min(DEPTH, int(round(hw * DEPTH))))
+
+        # Higher throughput_priority → stricter effective latency budget (prefer shallower exits).
+        effective_latency_budget_ms = float(base_latency_budget_ms) * (1.0 - 0.4 * tp)
+
         if exit_latency_ms is None:
+            # Simulated per-exit cost; replace with measured timings for a deployment study.
             exit_latency_ms = {
                 1: 10.0,
                 2: 20.0,
@@ -93,30 +103,35 @@ class Client:
         )
 
         feasible_exits = []
+        allowed_range = range(1, max_exit_hw + 1)
 
-        for exit_idx in range(1, DEPTH + 1):
+        for exit_idx in allowed_range:
             acc = exit_profile.get(exit_idx, 0.0)
             latency = exit_latency_ms.get(exit_idx, float("inf"))
 
-            if acc >= target_accuracy and latency <= latency_budget_ms:
+            if acc >= target_accuracy and latency <= effective_latency_budget_ms:
                 feasible_exits.append(exit_idx)
 
         if feasible_exits:
             selected_exit = min(feasible_exits)
         else:
             selected_exit = max(
-                range(1, DEPTH + 1),
+                allowed_range,
                 key=lambda e: (
                     exit_profile.get(e, 0.0)
-                    - max(0.0, exit_latency_ms.get(e, 0.0) - latency_budget_ms)
+                    - max(0.0, exit_latency_ms.get(e, 0.0) - effective_latency_budget_ms)
                 ),
             )
 
         return selected_exit, {
             "exit_accuracy_profile": exit_profile,
             "target_accuracy": target_accuracy,
-            "latency_budget_ms": latency_budget_ms,
+            "latency_budget_ms": base_latency_budget_ms,
+            "effective_latency_budget_ms": effective_latency_budget_ms,
             "exit_latency_ms": exit_latency_ms,
+            "hardware_score": hw,
+            "throughput_priority": tp,
+            "max_exit_hardware": max_exit_hw,
             "selected_exit": selected_exit,
         }
 
@@ -126,11 +141,15 @@ class Client:
     def train(self, global_weights, epochs=1, batch_size=32, lr=0.01, momentum=0.9,
               weight_decay=5e-4, mixup_alpha=0.0, warmup_epochs=0, drop_path_rate=0.0,
               mu=0.0, distill_weight=0.0, distill_temp=3.0, lr_schedule='cosine',
-              attn_drop_rate=0.0):
+              attn_drop_rate=0.0, train_max_exit_idx=None):
+        """train_max_exit_idx: if set, 0-based last exit to train (e.g. DEPTH-1 = full model), overriding assigned_exit."""
         model = get_vit_cifar(num_classes=self.num_classes, drop_path_rate=drop_path_rate,
                               attn_drop_rate=attn_drop_rate).to(self.device).train()
         model.load_state_dict(global_weights)
-        max_exit = self.get_assigned_exit_idx()
+        if train_max_exit_idx is not None:
+            max_exit = max(0, min(int(train_max_exit_idx), DEPTH - 1))
+        else:
+            max_exit = self.get_assigned_exit_idx()
 
         trainable_params = list(model.trainable_parameters(max_exit))
         optimizer = optim.AdamW(trainable_params, lr=lr, weight_decay=weight_decay)

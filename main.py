@@ -37,19 +37,34 @@ def get_args():
     parser.add_argument('--drop_path', type=float, default=0.1, help='Stochastic depth / drop path rate')
     parser.add_argument('--attn_drop', type=float, default=0.0, help='Attention dropout rate')
     parser.add_argument('--warmup_epochs', type=int, default=1, help='LR warmup epochs per client (0 = off)')
-    parser.add_argument('--allocation_policy', type=str, default='complexity_deeper',
-                        choices=['complexity_deeper', 'inverse', 'uniform', 'full'],
-                        help='Exit placement: complexity_deeper/inverse = requirement-aware (data metrics + '
-                             'requirements); uniform/full = fixed exit for all clients.')
+    parser.add_argument(
+        '--exit_assignment',
+        type=str,
+        default='requirement',
+        choices=['requirement', 'complexity', 'uniform', 'full'],
+        help='How each client exit is chosen: requirement = target accuracy + (simulated) latency/HW/throughput; '
+             'complexity = data-difficulty score maps to exit depth (--allocation_policy deeper vs inverse); '
+             'uniform / full = same exit for all clients. Client requirements and per-exit latencies are simulated '
+             'proof-of-concept values unless you extend the code with real measurements.',
+    )
+    parser.add_argument(
+        '--allocation_policy',
+        type=str,
+        default='complexity_deeper',
+        choices=['complexity_deeper', 'inverse', 'uniform', 'full'],
+        help='Used when --exit_assignment complexity (deeper exit for harder clients vs inverse), '
+             'or uniform/full within that allocator. Ignored when --exit_assignment is requirement, uniform, or full.',
+    )
     parser.add_argument('--uniform_exit', type=int, default=3,
-                        help='Exit used when allocation policy is uniform.')
+                        help='Exit index (1..DEPTH) when --exit_assignment uniform or when using uniform policy.')
     parser.add_argument('--probe_exit', type=int, default=2,
                         help='How many shallow exits to use when estimating client complexity.')
 
     parser.add_argument('--use_randaugment', action='store_true', default=False,
                         help='Use RandAugment for stronger data augmentation')
-    parser.add_argument('--distill_weight', type=float, default=0.0,
-                        help='Self-distillation weight (deeper exits teach shallower). 0 = off, try 0.1-0.3')
+    parser.add_argument('--distill_weight', type=float, default=0.1,
+                        help='Self-distillation weight (deeper exits teach shallower). 0 = off; default 0.1 helps '
+                             'multi-exit training; try 0.15-0.3 for stronger coupling.')
     parser.add_argument('--distill_temp', type=float, default=3.0,
                         help='Temperature for self-distillation KL divergence')
     parser.add_argument('--fedprox_mu', type=float, default=0.0,
@@ -62,8 +77,64 @@ def get_args():
     parser.add_argument('--save_results', type=str, default='',
                         help='Path to save JSON results. Empty = no save.')
 
+    parser.add_argument(
+        '--min_exit',
+        type=int,
+        default=1,
+        help='Floor on assigned exit (1..DEPTH). Values >1 avoid all clients collapsing to exit 1 so deeper '
+             'layers still receive gradients; recommended 3 for requirement-aware runs with fair full-model test.',
+    )
+    parser.add_argument(
+        '--full_depth_every',
+        type=int,
+        default=0,
+        help='Every N rounds, all participating clients train the full model (deepest exit) once, then resume '
+             'their assigned exit. 0 = disabled. Try 5 with requirement assignment.',
+    )
+    parser.add_argument(
+        '--always_full_clients',
+        type=str,
+        default='',
+        help='Comma-separated client ids (0-based) that always use full-depth local training, e.g. "0,3". '
+             'Empty = none.',
+    )
+
     parser.set_defaults(iid=True)
-    return parser.parse_args()
+    args = parser.parse_args()
+    # Legacy: fixed exits used to be selected via --allocation_policy uniform|full.
+    if args.exit_assignment == 'requirement' and args.allocation_policy in ('uniform', 'full'):
+        args.exit_assignment = args.allocation_policy
+
+    args.min_exit = max(1, min(int(args.min_exit), DEPTH))
+    if args.full_depth_every < 0:
+        args.full_depth_every = 0
+    return args
+
+
+def parse_always_full_clients(spec: str, num_users: int) -> set[int]:
+    out: set[int] = set()
+    if not spec or not str(spec).strip():
+        return out
+    for part in str(spec).split(','):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            cid = int(part)
+        except ValueError:
+            print(f"  [warn] always_full_clients: skip invalid token {part!r}")
+            continue
+        if 0 <= cid < num_users:
+            out.add(cid)
+        else:
+            print(f"  [warn] always_full_clients: id {cid} out of range [0, {num_users}); skipped")
+    return out
+
+
+def apply_min_exit_floor(assignments: dict[int, int], min_exit: int) -> dict[int, int]:
+    if min_exit <= 1:
+        return dict(assignments)
+    return {cid: min(DEPTH, max(int(exit_idx), int(min_exit))) for cid, exit_idx in assignments.items()}
 
 def set_seed(seed):
     random.seed(seed)
@@ -178,40 +249,79 @@ def assign_client_exits(clients, complexity_profiles, policy, uniform_exit):
     return assignments
 
 
-def assign_client_exits_by_requirements(clients, global_weights, policy='complexity_deeper', uniform_exit=3):
+def assign_client_exits_by_requirements(clients, global_weights):
     assignments = {}
     assignment_details = {}
-    uniform_exit = max(1, min(int(uniform_exit), DEPTH))
-
-    if policy == 'uniform':
-        for client in clients:
-            assignments[client.client_id] = uniform_exit
-            assignment_details[client.client_id] = {
-                "selected_exit": uniform_exit,
-                "policy": "uniform",
-            }
-        return assignments, assignment_details
-
-    if policy == 'full':
-        for client in clients:
-            assignments[client.client_id] = DEPTH
-            assignment_details[client.client_id] = {
-                "selected_exit": DEPTH,
-                "policy": "full",
-            }
-        return assignments, assignment_details
-
     for client in clients:
         selected_exit, details = client.find_min_exit_for_requirements(global_weights)
         assignments[client.client_id] = selected_exit
+        details = dict(details)
+        details["mode"] = "requirement"
         assignment_details[client.client_id] = details
-
     return assignments, assignment_details
 
 
-def print_assignment_table(clients):
+def compute_exit_assignments(
+    clients,
+    global_weights,
+    complexity_profiles,
+    exit_assignment,
+    allocation_policy,
+    uniform_exit,
+    min_exit=1,
+):
+    """Dispatch exit selection: requirement-aware, complexity-ranked, or fixed uniform/full; then apply min_exit floor."""
+    uniform_exit = max(1, min(int(uniform_exit), DEPTH))
+
+    if exit_assignment == 'uniform':
+        assignments = {c.client_id: uniform_exit for c in clients}
+        details = {
+            c.client_id: {"mode": "uniform", "selected_exit": uniform_exit}
+            for c in clients
+        }
+    elif exit_assignment == 'full':
+        assignments = {c.client_id: DEPTH for c in clients}
+        details = {c.client_id: {"mode": "full", "selected_exit": DEPTH} for c in clients}
+    elif exit_assignment == 'complexity':
+        assignments = assign_client_exits(
+            clients,
+            complexity_profiles,
+            policy=allocation_policy,
+            uniform_exit=uniform_exit,
+        )
+        details = {
+            cid: {
+                "mode": "complexity",
+                "policy": allocation_policy,
+                "selected_exit": exit_idx,
+            }
+            for cid, exit_idx in assignments.items()
+        }
+    else:
+        assignments, details = assign_client_exits_by_requirements(clients, global_weights)
+
+    before_floor = dict(assignments)
+    assignments = apply_min_exit_floor(before_floor, min_exit)
+    for cid, e_new in assignments.items():
+        det = details.setdefault(cid, {})
+        e_old = before_floor[cid]
+        det["selected_exit"] = e_new
+        if min_exit > 1 and e_new != e_old:
+            det["pre_min_exit_floor"] = e_old
+            det["min_exit_floor"] = min_exit
+
+    return assignments, details
+
+
+def print_assignment_table(clients, exit_assignment='requirement'):
     print_separator('-')
-    print("CLIENT REQUIREMENT-AWARE EXIT ASSIGNMENT")
+    title = {
+        'requirement': 'CLIENT EXIT ASSIGNMENT (requirement + data metrics)',
+        'complexity': 'CLIENT EXIT ASSIGNMENT (complexity-ranked)',
+        'uniform': 'CLIENT EXIT ASSIGNMENT (uniform)',
+        'full': 'CLIENT EXIT ASSIGNMENT (full depth)',
+    }.get(exit_assignment, 'CLIENT EXIT ASSIGNMENT')
+    print(title)
     print_separator('-')
     print("  Client | Samples | TargetAcc | Latency | HW   | Entropy | Conf. | Score  | Exit")
     print("  " + "-" * 88)
@@ -263,7 +373,12 @@ def main():
     print(f"  FEDERATED LEARNING - {args.dataset.upper()} EXPERIMENT")
     print_separator()
     print(f"\nDevice: {device}  |  Clients: {args.num_users}  |  Classes: {num_classes}")
-    print(f"Policy: {args.allocation_policy}  |  LR: {args.lr}  |  Schedule: {args.lr_schedule}")
+    print(f"Exit assignment: {args.exit_assignment}  |  allocation_policy (complexity only): {args.allocation_policy}")
+    print(
+        f"Min exit floor: {args.min_exit}  |  Full-depth every: {args.full_depth_every} rounds "
+        f"|  Always-full clients: {args.always_full_clients or 'none'}"
+    )
+    print(f"LR: {args.lr}  |  Schedule: {args.lr_schedule}")
     print(f"FedProx mu: {args.fedprox_mu}  |  Server Momentum: {args.server_momentum}")
     print(f"Self-Distillation: weight={args.distill_weight}, temp={args.distill_temp}")
     print(f"RandAugment: {args.use_randaugment}  |  Mixup: {args.mixup_alpha}  |  DropPath: {args.drop_path}")
@@ -312,12 +427,17 @@ def main():
         server.get_weights(),
         probe_exit=args.probe_exit
     )
-    exit_assignments, requirement_assignment_details = assign_client_exits_by_requirements(
+    exit_assignments, exit_assignment_details = compute_exit_assignments(
         clients,
         server.get_weights(),
-        policy=args.allocation_policy,
+        complexity_profiles,
+        exit_assignment=args.exit_assignment,
+        allocation_policy=args.allocation_policy,
         uniform_exit=args.uniform_exit,
+        min_exit=args.min_exit,
     )
+
+    always_full_set = parse_always_full_clients(args.always_full_clients, args.num_users)
 
     for client in clients:
         profile = next(
@@ -325,9 +445,9 @@ def main():
             if profile['client_id'] == client.client_id
         )
 
-        requirement_details = requirement_assignment_details.get(client.client_id, {})
+        assign_details = exit_assignment_details.get(client.client_id, {})
         profile["requirements"] = client.get_requirement_profile()
-        profile["requirement_assignment"] = requirement_details
+        profile["exit_assignment"] = assign_details
 
         client.set_assignment(
             assigned_exit=exit_assignments[client.client_id],
@@ -335,7 +455,7 @@ def main():
             complexity_breakdown=profile
         )
 
-    print_assignment_table(clients)
+    print_assignment_table(clients, exit_assignment=args.exit_assignment)
     print()
     
     test_loader = DataLoader(testset, batch_size=128, shuffle=False)
@@ -365,7 +485,14 @@ def main():
         print(f"\n{'='*80}")
         print(f"  ROUND {round_idx+1}/{args.rounds} | Learning Rate: {current_lr:.6f}")
         print(f"{'='*80}")
-        
+
+        full_depth_sync = (
+            args.full_depth_every > 0
+            and (round_idx + 1) % args.full_depth_every == 0
+        )
+        if full_depth_sync:
+            print(f"\n  [Full-depth sync] All participating clients train full model this round (exit {DEPTH}).")
+
         print("\n  LOCAL TRAINING PHASE")
         print("-" * 50)
         
@@ -373,6 +500,9 @@ def main():
         
         for idx in tqdm(idxs_users, desc=f"Training Round {round_idx+1}", leave=False):
             client = clients[idx]
+            train_max = None
+            if full_depth_sync or idx in always_full_set:
+                train_max = DEPTH - 1
             update, loss, acc = client.train(
                 global_weights, 
                 epochs=args.epochs, 
@@ -387,7 +517,8 @@ def main():
                 distill_weight=args.distill_weight,
                 distill_temp=args.distill_temp,
                 lr_schedule=args.lr_schedule,
-                attn_drop_rate=args.attn_drop
+                attn_drop_rate=args.attn_drop,
+                train_max_exit_idx=train_max,
             )
             client_updates.append(copy.deepcopy(update))
             local_losses.append(loss)
@@ -410,23 +541,26 @@ def main():
             complexity_profiles = compute_client_complexities(
                 clients, server.get_weights(), probe_exit=args.probe_exit
             )
-            exit_assignments, requirement_assignment_details = assign_client_exits_by_requirements(
+            exit_assignments, exit_assignment_details = compute_exit_assignments(
                 clients,
                 server.get_weights(),
-                policy=args.allocation_policy,
+                complexity_profiles,
+                exit_assignment=args.exit_assignment,
+                allocation_policy=args.allocation_policy,
                 uniform_exit=args.uniform_exit,
+                min_exit=args.min_exit,
             )
             for client in clients:
                 profile = next(p for p in complexity_profiles if p['client_id'] == client.client_id)
-                requirement_details = requirement_assignment_details.get(client.client_id, {})
+                assign_details = exit_assignment_details.get(client.client_id, {})
                 profile["requirements"] = client.get_requirement_profile()
-                profile["requirement_assignment"] = requirement_details
+                profile["exit_assignment"] = assign_details
                 client.set_assignment(
                     assigned_exit=exit_assignments[client.client_id],
                     complexity_score=profile['complexity_score'],
                     complexity_breakdown=profile
                 )
-            print_assignment_table(clients)
+            print_assignment_table(clients, exit_assignment=args.exit_assignment)
 
         print("\n  PER-CLIENT ANALYSIS (After Aggregation)")
         print("-" * 50)
