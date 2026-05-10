@@ -30,6 +30,20 @@ def get_args():
     parser.add_argument('--weight_decay', type=float, default=5e-4, help='Weight decay')
     parser.add_argument('--iid', action='store_true', help='Default set to IID. Use --non_iid for non-IID.')
     parser.add_argument('--non_iid', action='store_false', dest='iid', help='Set to non-IID partitioning')
+    parser.add_argument(
+        '--partition_strategy',
+        type=str,
+        default='random',
+        choices=['random', 'tiered', 'random_difficulty'],
+        help='random=IID random split, tiered=label-skew easy/medium/hard non-IID, '
+             'random_difficulty=mix random samples with easy/medium/hard image-difficulty buckets.',
+    )
+    parser.add_argument(
+        '--random_ratio',
+        type=float,
+        default=0.4,
+        help='For random_difficulty partition: fraction of each client data sampled randomly.',
+    )
     parser.add_argument('--seed', type=int, default=42, help='Random seed')
     parser.add_argument('--device', type=str, default='auto', choices=['auto', 'cpu', 'cuda', 'mps'],
                         help='Device: auto = CUDA > MPS > CPU')
@@ -98,6 +112,14 @@ def get_args():
         help='Comma-separated client ids (0-based) that always use full-depth local training, e.g. "0,3". '
              'Empty = none.',
     )
+    parser.add_argument(
+        '--warmup_full_rounds',
+        type=int,
+        default=10,
+        help='First N global rounds: all participating clients train at full depth (deepest exit) before '
+             'early-exit-assigned depths apply locally. Use 0 to disable. Stabilizes requirement-based exit '
+             'choice when the model is still untrained.',
+    )
 
     parser.set_defaults(iid=True)
     args = parser.parse_args()
@@ -108,6 +130,8 @@ def get_args():
     args.min_exit = max(1, min(int(args.min_exit), DEPTH))
     if args.full_depth_every < 0:
         args.full_depth_every = 0
+    args.random_ratio = float(min(1.0, max(0.0, args.random_ratio)))
+    args.warmup_full_rounds = max(0, int(args.warmup_full_rounds))
     return args
 
 
@@ -145,6 +169,11 @@ def set_seed(seed):
 
 
 def build_client_requirements(client_id, num_classes):
+    """Per-client SLO-style knobs (simulated). ``task_num_classes`` encodes how fine-grained
+    the *task* is meant to be for that client (story for the advisor), not inferred from
+    local CIFAR entropy. Exit depth when ``--exit_assignment requirement`` is chosen only
+    via ``find_min_exit_for_requirements`` using measured per-exit accuracy + these budgets.
+    """
     profiles = [
         {
             "target_accuracy": 80.0,
@@ -179,7 +208,7 @@ def print_client_analysis(client_id, train_loss, train_acc, eval_loss, eval_acc,
                           assigned_exit, complexity_score, class_dist=None):
     print(f"  ┌─ Client {client_id}")
     print(f"  │  Samples: {num_samples}")
-    print(f"  │  Assigned Exit: {assigned_exit}/{DEPTH} | Complexity: {complexity_score:.4f}")
+    print(f"  │  Assigned Exit: {assigned_exit}/{DEPTH} | Data diagnostic (entropy/conf): {complexity_score:.4f}")
     print(f"  │  Training   → Loss: {train_loss:.4f} | Accuracy: {train_acc:.2f}%")
     print(f"  │  Evaluation → Loss: {eval_loss:.4f} | Accuracy: {eval_acc:.2f}%")
     if class_dist:
@@ -373,11 +402,15 @@ def main():
     print(f"  FEDERATED LEARNING - {args.dataset.upper()} EXPERIMENT")
     print_separator()
     print(f"\nDevice: {device}  |  Clients: {args.num_users}  |  Classes: {num_classes}")
+    print(
+        f"Partition: {args.partition_strategy}  |  IID flag: {args.iid}  |  random_ratio: {args.random_ratio}"
+    )
     print(f"Exit assignment: {args.exit_assignment}  |  allocation_policy (complexity only): {args.allocation_policy}")
     print(
         f"Min exit floor: {args.min_exit}  |  Full-depth every: {args.full_depth_every} rounds "
         f"|  Always-full clients: {args.always_full_clients or 'none'}"
     )
+    print(f"Warmup full-depth rounds: {args.warmup_full_rounds} (0 = off)")
     print(f"LR: {args.lr}  |  Schedule: {args.lr_schedule}")
     print(f"FedProx mu: {args.fedprox_mu}  |  Server Momentum: {args.server_momentum}")
     print(f"Self-Distillation: weight={args.distill_weight}, temp={args.distill_temp}")
@@ -385,17 +418,28 @@ def main():
     print()
     
     print(f"Loading {args.dataset.upper()} dataset...")
-    trainset, testset = load_data(use_augmentation=True, dataset_name=args.dataset,
-                                  use_randaugment=args.use_randaugment)
-    
-    print(f"Partitioning data among {args.num_users} clients...")
+    trainset, testset = load_data(
+        use_augmentation=True,
+        dataset_name=args.dataset,
+        use_randaugment=args.use_randaugment,
+    )
+    # Same underlying sample order as trainset; no random augs so difficulty / splits are stable.
+    partition_trainset, _ = load_data(
+        use_augmentation=False,
+        dataset_name=args.dataset,
+        use_randaugment=False,
+    )
+
+    print(f"Partitioning data among {args.num_users} clients (no-augmentation view for indices only)...")
     user_groups, partition_metadata = partition_data(
-        trainset,
+        partition_trainset,
         args.num_users,
         iid=args.iid,
         seed=args.seed,
         return_metadata=True,
-        num_classes=num_classes
+        num_classes=num_classes,
+        strategy=args.partition_strategy,
+        random_ratio=args.random_ratio,
     )
     
     server = Server(device=device, drop_path_rate=args.drop_path, num_classes=num_classes,
@@ -490,8 +534,14 @@ def main():
             args.full_depth_every > 0
             and (round_idx + 1) % args.full_depth_every == 0
         )
+        warmup_full = round_idx < args.warmup_full_rounds
         if full_depth_sync:
             print(f"\n  [Full-depth sync] All participating clients train full model this round (exit {DEPTH}).")
+        if warmup_full and round_idx == 0 and args.warmup_full_rounds > 0:
+            print(
+                f"\n  [Warmup full-depth] Rounds 1–{args.warmup_full_rounds}: all clients train deepest exit "
+                f"(then assigned early-exit depths apply)."
+            )
 
         print("\n  LOCAL TRAINING PHASE")
         print("-" * 50)
@@ -501,7 +551,7 @@ def main():
         for idx in tqdm(idxs_users, desc=f"Training Round {round_idx+1}", leave=False):
             client = clients[idx]
             train_max = None
-            if full_depth_sync or idx in always_full_set:
+            if warmup_full or full_depth_sync or idx in always_full_set:
                 train_max = DEPTH - 1
             update, loss, acc = client.train(
                 global_weights, 
@@ -534,9 +584,47 @@ def main():
         
         _, coverage_stats = server.aggregate(client_updates)
 
-        if (args.reassign_interval > 0
-                and (round_idx + 1) % args.reassign_interval == 0
-                and round_idx < args.rounds - 1):
+        just_finished_warmup = (
+            args.warmup_full_rounds > 0
+            and (round_idx + 1) == args.warmup_full_rounds
+            and round_idx < args.rounds - 1
+        )
+
+        if just_finished_warmup:
+            print(
+                f"\n  [Post-warmup Re-assignment] Round {round_idx + 1}: "
+                "re-computing exits after full-depth warmup..."
+            )
+            complexity_profiles = compute_client_complexities(
+                clients, server.get_weights(), probe_exit=args.probe_exit
+            )
+            exit_assignments, exit_assignment_details = compute_exit_assignments(
+                clients,
+                server.get_weights(),
+                complexity_profiles,
+                exit_assignment=args.exit_assignment,
+                allocation_policy=args.allocation_policy,
+                uniform_exit=args.uniform_exit,
+                min_exit=args.min_exit,
+            )
+            for client in clients:
+                profile = next(p for p in complexity_profiles if p['client_id'] == client.client_id)
+                assign_details = exit_assignment_details.get(client.client_id, {})
+                profile["requirements"] = client.get_requirement_profile()
+                profile["exit_assignment"] = assign_details
+                client.set_assignment(
+                    assigned_exit=exit_assignments[client.client_id],
+                    complexity_score=profile['complexity_score'],
+                    complexity_breakdown=profile,
+                )
+            print_assignment_table(clients, exit_assignment=args.exit_assignment)
+
+        if (
+            not just_finished_warmup
+            and args.reassign_interval > 0
+            and (round_idx + 1) % args.reassign_interval == 0
+            and round_idx < args.rounds - 1
+        ):
             print(f"\n  [Dynamic Re-assignment] Round {round_idx+1}: re-computing client complexities...")
             complexity_profiles = compute_client_complexities(
                 clients, server.get_weights(), probe_exit=args.probe_exit
@@ -577,9 +665,9 @@ def main():
                 eval_loss=eval_loss,
                 eval_acc=eval_acc,
                 num_samples=round_client_stats[idx]['num_samples'],
-                assigned_exit=round_client_stats[idx]['assigned_exit'],
-                complexity_score=round_client_stats[idx]['complexity_score'],
-                class_dist=class_dist
+                assigned_exit=client.assigned_exit,
+                complexity_score=client.complexity_score,
+                class_dist=class_dist,
             )
         
         test_loss, test_acc, per_class_acc = server.evaluate(test_loader, class_names=class_names)
@@ -642,6 +730,7 @@ def main():
             'best_acc_so_far': best_accuracy,
             'lr': current_lr,
             'per_exit': {str(k): v for k, v in per_exit_metrics.items()},
+            'client_metrics': {str(k): v for k, v in client_eval_metrics.items()},
         })
         
         current_lr *= args.lr_decay
@@ -725,6 +814,7 @@ def main():
         'mean_client_accuracy': final_client_summary['mean_accuracy'],
         'worst_client_accuracy': final_client_summary['worst_accuracy'],
         'per_exit': {str(k): v for k, v in final_per_exit.items()},
+        'client_metrics': {str(k): v for k, v in final_client_metrics.items()},
     }
 
     if args.save_results:

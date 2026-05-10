@@ -1,4 +1,5 @@
 venv/
+.venv/
 __pycache__/
 *.pyc
 .DS_Store
@@ -13,6 +14,9 @@ data/test_32x32.mat
 data/extra_32x32.mat
 data/FashionMNIST/
 data/*.gz
+
+# Automated defense baseline outputs (large JSON)
+results/defense_baselines/
 
 # LaTeX build artifacts
 *.aux

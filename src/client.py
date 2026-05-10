@@ -63,6 +63,12 @@ class Client:
         exit_latency_ms=None,
         batch_size=64,
     ):
+        """Shallowest exit k such that per-exit local accuracy and (simulated) latency
+        meet the client's explicit requirements; hardware caps max k; throughput tightens
+        latency budget. Exit choice is *not* derived from label-entropy ranking (see
+        complexity mode in main.py). ``task_num_classes`` in requirements is metadata
+        for the deployment story (e.g. binary vs fine-grained task), not the CIFAR label count.
+        """
         requirements = self.get_requirement_profile()
 
         target_accuracy = (
@@ -133,6 +139,7 @@ class Client:
             "throughput_priority": tp,
             "max_exit_hardware": max_exit_hw,
             "selected_exit": selected_exit,
+            "task_num_classes": int(requirements.get("task_num_classes", self.num_classes)),
         }
 
     def get_assigned_exit_idx(self):
