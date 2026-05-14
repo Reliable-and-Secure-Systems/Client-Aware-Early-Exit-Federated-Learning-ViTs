@@ -1,12 +1,29 @@
 import torch
 import copy
-from models.vit import get_vit_cifar, EXIT_THRESHOLD, DEPTH
+from models.vit import get_vit_cifar, EXIT_THRESHOLD
 
 class Server:
-    def __init__(self, device='cpu', drop_path_rate=0.0, num_classes=10, server_momentum=0.0,
-                 attn_drop_rate=0.0):
-        self.global_model = get_vit_cifar(num_classes=num_classes, drop_path_rate=drop_path_rate,
-                                          attn_drop_rate=attn_drop_rate).to(device)
+    def __init__(
+        self,
+        device='cpu',
+        drop_path_rate=0.0,
+        num_classes=10,
+        server_momentum=0.0,
+        attn_drop_rate=0.0,
+        embed_dim=256,
+        depth=6,
+        num_heads=4,
+        mlp_dropout=0.0,
+    ):
+        self.global_model = get_vit_cifar(
+            num_classes=num_classes,
+            drop_path_rate=drop_path_rate,
+            attn_drop_rate=attn_drop_rate,
+            embed_dim=embed_dim,
+            depth=depth,
+            num_heads=num_heads,
+            mlp_dropout=mlp_dropout,
+        ).to(device)
         self.device = device
         self.num_classes = num_classes
         self.round_history = []
@@ -82,7 +99,8 @@ class Server:
             for images, labels in testloader:
                 images, labels = images.to(self.device), labels.to(self.device)
                 
-                outputs = self.global_model.forward_until_exit(images, max_exit=DEPTH - 1)
+                d = self.global_model.depth
+                outputs = self.global_model.forward_until_exit(images, max_exit=d - 1)
                 final_logits = outputs[-1]
                 
                 loss = criterion(final_logits, labels)
@@ -115,7 +133,8 @@ class Server:
 
     def evaluate_per_exit(self, testloader):
         self.global_model.eval()
-        totals = [{'correct': 0, 'loss': 0.0} for _ in range(DEPTH)]
+        d = self.global_model.depth
+        totals = [{'correct': 0, 'loss': 0.0} for _ in range(d)]
         total = 0
         criterion = torch.nn.CrossEntropyLoss()
 
@@ -151,7 +170,8 @@ class Server:
 
         class_correct = [0] * self.num_classes
         class_total = [0] * self.num_classes
-        exit_counts = [0] * DEPTH
+        d = self.global_model.depth
+        exit_counts = [0] * d
 
         with torch.no_grad():
             for images, labels in testloader:
@@ -184,11 +204,11 @@ class Server:
             else:
                 per_class_acc[str(i)] = 0.0
 
-        avg_exit = sum(i * c for i, c in enumerate(exit_counts)) / total if total > 0 else (DEPTH - 1)
-        layers_saved = (1 - (avg_exit + 1) / DEPTH) * 100
+        avg_exit = sum(i * c for i, c in enumerate(exit_counts)) / total if total > 0 else (d - 1)
+        layers_saved = (1 - (avg_exit + 1) / d) * 100
 
         print(f"\n  [Early Exit Inference] threshold={threshold}")
-        print(f"    Accuracy: {accuracy:.2f}%  |  Avg Exit Layer: {avg_exit + 1:.2f}/{DEPTH}  |  Compute Saved: {layers_saved:.1f}%")
+        print(f"    Accuracy: {accuracy:.2f}%  |  Avg Exit Layer: {avg_exit + 1:.2f}/{d}  |  Compute Saved: {layers_saved:.1f}%")
         print("    Exit Distribution:")
         for i, count in enumerate(exit_counts):
             pct = 100.0 * count / total if total > 0 else 0

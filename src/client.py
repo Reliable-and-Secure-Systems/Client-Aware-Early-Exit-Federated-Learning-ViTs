@@ -7,6 +7,34 @@ import numpy as np
 import math
 from models.vit import get_vit_cifar, EarlyExitLoss, DEPTH
 
+
+def _rand_bbox(h, w, lam):
+    cut_rat = np.sqrt(max(0.0, min(1.0, 1.0 - lam)))
+    cut_w = max(1, int(w * cut_rat))
+    cut_h = max(1, int(h * cut_rat))
+    cx = np.random.randint(w)
+    cy = np.random.randint(h)
+    bbx1 = int(np.clip(cx - cut_w // 2, 0, w))
+    bby1 = int(np.clip(cy - cut_h // 2, 0, h))
+    bbx2 = int(np.clip(cx + (cut_w - cut_w // 2), 0, w))
+    bby2 = int(np.clip(cy + (cut_h - cut_h // 2), 0, h))
+    return bbx1, bby1, bbx2, bby2
+
+
+def _apply_cutmix(images, labels, alpha, num_classes, device):
+    lam = float(np.random.beta(alpha, alpha))
+    _, _, h, w = images.shape
+    idx = torch.randperm(images.size(0), device=device)
+    bbx1, bby1, bbx2, bby2 = _rand_bbox(h, w, lam)
+    mixed = images.clone()
+    mixed[:, :, bbx1:bbx2, bby1:bby2] = images[idx, :, bbx1:bbx2, bby1:bby2]
+    lam_box = 1.0 - (bbx2 - bbx1) * (bby2 - bby1) / (h * w)
+    lam_box = float(np.clip(lam_box, 0.0, 1.0))
+    y_a, y_b = labels, labels[idx]
+    soft = lam_box * F.one_hot(y_a, num_classes).float() + (1.0 - lam_box) * F.one_hot(y_b, num_classes).float()
+    return mixed, soft, lam_box, y_a, y_b
+
+
 class Client:
     def __init__(
         self,
@@ -17,6 +45,7 @@ class Client:
         partition_profile=None,
         num_classes=10,
         requirements=None,
+        vit_config=None,
     ):
         self.client_id = client_id
         self.dataset = Subset(dataset, indices)
@@ -34,7 +63,9 @@ class Client:
             "task_num_classes": num_classes,
         }
 
-        self.assigned_exit = DEPTH
+        self.vit_config = dict(vit_config) if vit_config else {}
+        self.model_depth = int(self.vit_config.get("depth", DEPTH))
+        self.assigned_exit = self.model_depth
         self.complexity_score = 0.0
         self.complexity_breakdown = {}
 
@@ -87,21 +118,15 @@ class Client:
         tp = float(np.clip(requirements.get("throughput_priority", 0.5), 0.0, 1.0))
 
         # Deepest exit index this client is assumed to afford (proof-of-concept cap).
-        max_exit_hw = max(1, min(DEPTH, int(round(hw * DEPTH))))
+        d = self.model_depth
+        max_exit_hw = max(1, min(d, int(round(hw * d))))
 
         # Higher throughput_priority → stricter effective latency budget (prefer shallower exits).
         effective_latency_budget_ms = float(base_latency_budget_ms) * (1.0 - 0.4 * tp)
 
         if exit_latency_ms is None:
             # Simulated per-exit cost; replace with measured timings for a deployment study.
-            exit_latency_ms = {
-                1: 10.0,
-                2: 20.0,
-                3: 30.0,
-                4: 40.0,
-                5: 50.0,
-                6: 60.0,
-            }
+            exit_latency_ms = {i: float(i * 10.0) for i in range(1, d + 1)}
 
         exit_profile = self.evaluate_exit_profile(
             global_weights,
@@ -145,16 +170,44 @@ class Client:
     def get_assigned_exit_idx(self):
         return max(0, self.assigned_exit - 1)
         
-    def train(self, global_weights, epochs=1, batch_size=32, lr=0.01, momentum=0.9,
-              weight_decay=5e-4, mixup_alpha=0.0, warmup_epochs=0, drop_path_rate=0.0,
-              mu=0.0, distill_weight=0.0, distill_temp=3.0, lr_schedule='cosine',
-              attn_drop_rate=0.0, train_max_exit_idx=None):
-        """train_max_exit_idx: if set, 0-based last exit to train (e.g. DEPTH-1 = full model), overriding assigned_exit."""
-        model = get_vit_cifar(num_classes=self.num_classes, drop_path_rate=drop_path_rate,
-                              attn_drop_rate=attn_drop_rate).to(self.device).train()
+    def _vit_kwargs(self, drop_path_rate, attn_drop_rate):
+        kw = {
+            "num_classes": self.num_classes,
+            "drop_path_rate": drop_path_rate,
+            "attn_drop_rate": attn_drop_rate,
+        }
+        kw.update(self.vit_config)
+        return kw
+
+    def _make_model(self, drop_path_rate, attn_drop_rate):
+        return get_vit_cifar(**self._vit_kwargs(drop_path_rate, attn_drop_rate)).to(self.device)
+
+    def train(
+        self,
+        global_weights,
+        epochs=1,
+        batch_size=32,
+        lr=0.01,
+        momentum=0.9,
+        weight_decay=5e-4,
+        mixup_alpha=0.0,
+        cutmix_alpha=0.0,
+        cutmix_prob=0.5,
+        warmup_epochs=0,
+        drop_path_rate=0.0,
+        mu=0.0,
+        distill_weight=0.0,
+        distill_temp=3.0,
+        lr_schedule="cosine",
+        attn_drop_rate=0.0,
+        train_max_exit_idx=None,
+    ):
+        """train_max_exit_idx: if set, 0-based last exit to train (full model = depth-1), overriding assigned_exit."""
+        model = self._make_model(drop_path_rate, attn_drop_rate).train()
         model.load_state_dict(global_weights)
+        md = model.depth
         if train_max_exit_idx is not None:
-            max_exit = max(0, min(int(train_max_exit_idx), DEPTH - 1))
+            max_exit = max(0, min(int(train_max_exit_idx), md - 1))
         else:
             max_exit = self.get_assigned_exit_idx()
 
@@ -166,6 +219,7 @@ class Client:
         step = 0
 
         criterion = EarlyExitLoss(
+            depth=md,
             distill_weight=distill_weight,
             distill_temp=distill_temp,
         ).to(self.device)
@@ -178,6 +232,7 @@ class Client:
         epoch_loss = []
         epoch_acc = []
         use_mixup = mixup_alpha > 0
+        use_cutmix = cutmix_alpha > 0
 
         for epoch in range(epochs):
             batch_loss = []
@@ -193,13 +248,30 @@ class Client:
                     g['lr'] = current_lr
                 step += 1
 
-                if use_mixup:
-                    lam = np.random.beta(mixup_alpha, mixup_alpha)
+                do_cutmix = False
+                if use_cutmix and use_mixup:
+                    do_cutmix = torch.rand(1).item() < cutmix_prob
+                elif use_cutmix:
+                    do_cutmix = True
+
+                lam_m = None
+                y1 = y2 = None
+                if do_cutmix and use_cutmix:
+                    mixed_x, soft_labels, lam_box, y1, y2 = _apply_cutmix(
+                        images, labels, cutmix_alpha, self.num_classes, images.device
+                    )
+                    lam_m = lam_box
+                    optimizer.zero_grad()
+                    outputs = model.forward_until_exit(mixed_x, max_exit=max_exit)
+                    loss = criterion(outputs, soft_labels, max_exit=max_exit)
+                elif use_mixup:
+                    lam_m = float(np.random.beta(mixup_alpha, mixup_alpha))
                     idx = torch.randperm(images.size(0), device=images.device)
-                    mixed_x = lam * images + (1 - lam) * images[idx]
+                    mixed_x = lam_m * images + (1 - lam_m) * images[idx]
                     y1, y2 = labels, labels[idx]
-                    soft_labels = (lam * F.one_hot(y1, self.num_classes).float()
-                                   + (1 - lam) * F.one_hot(y2, self.num_classes).float())
+                    soft_labels = lam_m * F.one_hot(y1, self.num_classes).float() + (
+                        1 - lam_m
+                    ) * F.one_hot(y2, self.num_classes).float()
                     optimizer.zero_grad()
                     outputs = model.forward_until_exit(mixed_x, max_exit=max_exit)
                     loss = criterion(outputs, soft_labels, max_exit=max_exit)
@@ -222,8 +294,14 @@ class Client:
                 batch_loss.append(loss.item())
                 _, predicted = outputs[-1].max(1)
                 total += labels.size(0)
-                if use_mixup:
-                    correct += (lam * (predicted == y1).float() + (1 - lam) * (predicted == y2).float()).sum().item()
+                if do_cutmix and use_cutmix and lam_m is not None and y1 is not None:
+                    correct += (
+                        lam_m * (predicted == y1).float() + (1.0 - lam_m) * (predicted == y2).float()
+                    ).sum().item()
+                elif use_mixup and lam_m is not None and y1 is not None:
+                    correct += (
+                        lam_m * (predicted == y1).float() + (1 - lam_m) * (predicted == y2).float()
+                    ).sum().item()
                 else:
                     correct += predicted.eq(labels).sum().item()
 
@@ -254,10 +332,11 @@ class Client:
         return base_lr
 
     def evaluate(self, global_weights, batch_size=64, exit_override=None):
-        model = get_vit_cifar(num_classes=self.num_classes).to(self.device)
+        model = self._make_model(0.0, 0.0)
         model.load_state_dict(global_weights)
         model.eval()
-        max_exit = max(0, min((exit_override or self.assigned_exit) - 1, DEPTH - 1))
+        md = model.depth
+        max_exit = max(0, min((exit_override or self.assigned_exit) - 1, md - 1))
         
         criterion = nn.CrossEntropyLoss()
         dataloader = DataLoader(self.dataset, batch_size=batch_size, shuffle=False)
@@ -287,13 +366,14 @@ class Client:
 
     def evaluate_exit_profile(self, global_weights, batch_size=64, max_exit_idx=None):
         """Profile accuracy at each early exit. Default: all exits (needed for requirement-based assignment)."""
-        model = get_vit_cifar(num_classes=self.num_classes).to(self.device)
+        model = self._make_model(0.0, 0.0)
         model.load_state_dict(global_weights)
         model.eval()
+        md = model.depth
         if max_exit_idx is None:
-            max_exit = DEPTH - 1
+            max_exit = md - 1
         else:
-            max_exit = max(0, min(int(max_exit_idx), DEPTH - 1))
+            max_exit = max(0, min(int(max_exit_idx), md - 1))
         dataloader = DataLoader(self.dataset, batch_size=batch_size, shuffle=False)
 
         correct = [0] * (max_exit + 1)
@@ -325,12 +405,13 @@ class Client:
         normalized_entropy = float(entropy / max_entropy) if max_entropy > 0 else 0.0
         imbalance = float(1.0 - probs.min() / (probs.max() + 1e-12)) if len(probs) > 0 else 0.0
 
-        model = get_vit_cifar(num_classes=self.num_classes).to(self.device)
+        model = self._make_model(0.0, 0.0)
         model.load_state_dict(global_weights)
         model.eval()
+        md = model.depth
 
         dataloader = DataLoader(self.dataset, batch_size=batch_size, shuffle=False)
-        probe_exit = max(1, min(probe_exit, DEPTH))
+        probe_exit = max(1, min(probe_exit, md))
 
         confidence_sum = 0.0
         confidence_count = 0
