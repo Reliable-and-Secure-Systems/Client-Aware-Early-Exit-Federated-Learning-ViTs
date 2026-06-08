@@ -1,0 +1,1117 @@
+import argparse
+import random
+import torch
+import numpy as np
+import copy
+import json
+import time
+import os
+from tqdm import tqdm
+from data.partition import load_data, partition_data, get_class_distribution, get_dataset_config
+from src.client import Client
+from src.server import Server
+from torch.utils.data import DataLoader
+from models.vit import DEPTH
+
+
+def get_args():
+    parser = argparse.ArgumentParser(description="Federated Learning Simulation")
+
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="cifar10",
+        choices=["cifar10", "cifar100", "svhn", "fmnist"],
+        help="Dataset to use.",
+    )
+    parser.add_argument("--data_root", type=str, default="./data", help="Directory used for downloaded datasets")
+    parser.add_argument("--rounds", type=int, default=30, help="Number of global communication rounds")
+    parser.add_argument("--num_users", type=int, default=6, help="Number of clients (6 recommended for 6 early exits)")
+    parser.add_argument("--frac", type=float, default=1.0, help="Fraction of clients participating per round")
+    parser.add_argument("--epochs", type=int, default=5, help="Local epochs per round")
+    parser.add_argument("--local_bs", type=int, default=128, help="Local batch size")
+    parser.add_argument("--lr", type=float, default=0.001, help="Initial learning rate (AdamW)")
+    parser.add_argument(
+        "--lr_schedule",
+        type=str,
+        default="cosine",
+        choices=["cosine", "constant"],
+        help="Per-client LR schedule within each round.",
+    )
+    parser.add_argument(
+        "--lr_decay",
+        type=float,
+        default=1.0,
+        help="LR decay factor applied between rounds (1.0 = no decay; cosine handles per-round)",
+    )
+    parser.add_argument("--momentum", type=float, default=0.9, help="Optimizer momentum (unused for AdamW)")
+    parser.add_argument("--weight_decay", type=float, default=5e-4, help="Weight decay")
+    parser.add_argument("--iid", action="store_true", help="Default set to IID. Use --non_iid for non-IID.")
+    parser.add_argument("--non_iid", action="store_false", dest="iid", help="Set to non-IID partitioning")
+    parser.add_argument(
+        "--partition_strategy",
+        type=str,
+        default="random",
+        choices=["random", "tiered", "random_difficulty", "dirichlet"],
+        help="random=IID random split, tiered=label-skew easy/medium/hard non-IID, "
+        "random_difficulty=mix random samples with easy/medium/hard image-difficulty buckets, "
+        "dirichlet=label-skew non-IID controlled by --dirichlet_alpha.",
+    )
+    parser.add_argument(
+        "--random_ratio",
+        type=float,
+        default=0.4,
+        help="For random_difficulty partition: fraction of each client data sampled randomly.",
+    )
+    parser.add_argument(
+        "--dirichlet_alpha",
+        type=float,
+        default=0.5,
+        help="Dirichlet concentration parameter for non-IID label-skew. Smaller = more non-IID.",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        choices=["auto", "cpu", "cuda", "mps"],
+        help="Device: auto = CUDA > MPS > CPU",
+    )
+    parser.add_argument("--mixup_alpha", type=float, default=0.2, help="Mixup alpha (0 = off). DeiT-style strong aug: try 0.8")
+    parser.add_argument(
+        "--cutmix_alpha",
+        type=float,
+        default=0.0,
+        help="CutMix beta alpha (0 = off). DeiT-style: try 1.0 together with MixUp.",
+    )
+    parser.add_argument(
+        "--cutmix_prob",
+        type=float,
+        default=0.5,
+        help="If both MixUp and CutMix are on: probability of CutMix vs MixUp per batch.",
+    )
+    parser.add_argument("--drop_path", type=float, default=0.1, help="Stochastic depth / drop path rate")
+    parser.add_argument("--attn_drop", type=float, default=0.0, help="Attention dropout rate")
+    parser.add_argument("--warmup_epochs", type=int, default=1, help="LR warmup epochs per client (0 = off)")
+    parser.add_argument(
+        "--exit_assignment",
+        type=str,
+        default="requirement",
+        choices=["requirement", "complexity", "uniform", "full"],
+        help="How each client exit is chosen: requirement = target accuracy + (simulated) latency/HW/throughput; "
+        "complexity = data-difficulty score maps to exit depth (--allocation_policy deeper vs inverse); "
+        "uniform / full = same exit for all clients. Client requirements and per-exit latencies are simulated "
+        "proof-of-concept values unless you extend the code with real measurements.",
+    )
+    parser.add_argument(
+        "--allocation_policy",
+        type=str,
+        default="complexity_deeper",
+        choices=["complexity_deeper", "inverse", "uniform", "full"],
+        help="Used when --exit_assignment complexity (deeper exit for harder clients vs inverse), "
+        "or uniform/full within that allocator. Ignored when --exit_assignment is requirement, uniform, or full.",
+    )
+    parser.add_argument(
+        "--uniform_exit",
+        type=int,
+        default=3,
+        help="Exit index (1..DEPTH) when --exit_assignment uniform or when using uniform policy.",
+    )
+    parser.add_argument(
+        "--probe_exit", type=int, default=2, help="How many shallow exits to use when estimating client complexity."
+    )
+    parser.add_argument(
+        "--embed_dim",
+        type=int,
+        default=256,
+        help="ViT embedding dimension (must be divisible by num_heads).",
+    )
+    parser.add_argument("--depth", type=int, default=DEPTH, help="Number of transformer blocks / early exits.")
+    parser.add_argument("--num_heads", type=int, default=4, help="Attention heads.")
+    parser.add_argument(
+        "--mlp_drop",
+        type=float,
+        default=0.0,
+        help="Dropout inside MLP blocks (DeiT default recipe uses 0; use drop_path + AugReg instead).",
+    )
+
+    parser.add_argument(
+        "--use_randaugment", action="store_true", default=False, help="Use RandAugment for stronger data augmentation"
+    )
+    parser.add_argument(
+        "--distill_weight",
+        type=float,
+        default=0.1,
+        help="Self-distillation weight (deeper exits teach shallower). 0 = off; default 0.1 helps "
+        "multi-exit training; try 0.15-0.3 for stronger coupling.",
+    )
+    parser.add_argument(
+        "--distill_temp", type=float, default=3.0, help="Temperature for self-distillation KL divergence"
+    )
+    parser.add_argument(
+        "--fedprox_mu", type=float, default=0.0, help="FedProx proximal term weight. 0 = off (pure FedAvg), try 0.01"
+    )
+    parser.add_argument(
+        "--server_momentum",
+        type=float,
+        default=0.0,
+        help="Server-side momentum (FedAvgM, EMA-style). 0 = off, try 0.5-0.7",
+    )
+
+    parser.add_argument(
+        "--reassign_interval",
+        type=int,
+        default=10,
+        help="Re-compute client complexities and reassign exits every N rounds. 0 = disabled.",
+    )
+    parser.add_argument("--save_results", type=str, default="", help="Path to save JSON results. Empty = no save.")
+
+    parser.add_argument(
+        "--early_stop_acc",
+        type=float,
+        default=0.0,
+        help="Stop training when global test accuracy reaches this percentage. Use 0 to disable.",
+    )
+    parser.add_argument(
+        "--early_stop_min_rounds",
+        type=int,
+        default=1,
+        help="Minimum number of rounds before early stopping is allowed.",
+    )
+    parser.add_argument(
+        "--convergence_patience",
+        type=int,
+        default=0,
+        help="Stop if global accuracy does not improve by convergence_min_delta for this many rounds. Use 0 to disable.",
+    )
+    parser.add_argument(
+        "--convergence_min_delta",
+        type=float,
+        default=0.05,
+        help="Minimum global accuracy improvement in percentage points required to reset convergence patience.",
+    )
+
+    parser.add_argument(
+        "--min_exit",
+        type=int,
+        default=1,
+        help="Floor on assigned exit (1..DEPTH). Values >1 avoid all clients collapsing to exit 1 so deeper "
+        "layers still receive gradients; recommended 3 for requirement-aware runs with fair full-model test.",
+    )
+    parser.add_argument(
+        "--full_depth_every",
+        type=int,
+        default=0,
+        help="Every N rounds, all participating clients train the full model (deepest exit) once, then resume "
+        "their assigned exit. 0 = disabled. Try 5 with requirement assignment.",
+    )
+    parser.add_argument(
+        "--always_full_clients",
+        type=str,
+        default="",
+        help='Comma-separated client ids (0-based) that always use full-depth local training, e.g. "0,3". '
+        "Empty = none.",
+    )
+    parser.add_argument(
+        "--warmup_full_rounds",
+        type=int,
+        default=10,
+        help="First N global rounds: all participating clients train at full depth (deepest exit) before "
+        "early-exit-assigned depths apply locally. Use 0 to disable. Stabilizes requirement-based exit "
+        "choice when the model is still untrained.",
+    )
+
+    parser.set_defaults(iid=True)
+    args = parser.parse_args()
+    # Legacy: fixed exits used to be selected via --allocation_policy uniform|full.
+    if args.exit_assignment == "requirement" and args.allocation_policy in ("uniform", "full"):
+        args.exit_assignment = args.allocation_policy
+
+    if args.embed_dim % args.num_heads != 0:
+        raise SystemExit(f"embed_dim ({args.embed_dim}) must be divisible by num_heads ({args.num_heads})")
+    d = max(1, int(args.depth))
+    args.depth = d
+    args.uniform_exit = max(1, min(int(args.uniform_exit), d))
+    args.min_exit = max(1, min(int(args.min_exit), d))
+    args.probe_exit = max(1, min(int(args.probe_exit), d))
+    if args.full_depth_every < 0:
+        args.full_depth_every = 0
+    args.random_ratio = float(min(1.0, max(0.0, args.random_ratio)))
+    args.dirichlet_alpha = float(max(1e-6, args.dirichlet_alpha))
+    args.warmup_full_rounds = max(0, int(args.warmup_full_rounds))
+    args.cutmix_prob = float(min(1.0, max(0.0, args.cutmix_prob)))
+    args.early_stop_acc = float(max(0.0, args.early_stop_acc))
+    args.early_stop_min_rounds = max(1, int(args.early_stop_min_rounds))
+    args.convergence_patience = max(0, int(args.convergence_patience))
+    args.convergence_min_delta = float(max(0.0, args.convergence_min_delta))
+    return args
+
+
+def parse_always_full_clients(spec: str, num_users: int) -> set[int]:
+    out: set[int] = set()
+    if not spec or not str(spec).strip():
+        return out
+    for part in str(spec).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            cid = int(part)
+        except ValueError:
+            print(f"  [warn] always_full_clients: skip invalid token {part!r}")
+            continue
+        if 0 <= cid < num_users:
+            out.add(cid)
+        else:
+            print(f"  [warn] always_full_clients: id {cid} out of range [0, {num_users}); skipped")
+    return out
+
+
+def apply_min_exit_floor(assignments: dict[int, int], min_exit: int, model_depth: int) -> dict[int, int]:
+    if min_exit <= 1:
+        return dict(assignments)
+    return {cid: min(model_depth, max(int(exit_idx), int(min_exit))) for cid, exit_idx in assignments.items()}
+
+
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def build_client_requirements(client_id, num_classes):
+    """Per-client SLO-style knobs (simulated). ``task_num_classes`` encodes how fine-grained
+    the *task* is meant to be for that client (story for the advisor), not inferred from
+    local CIFAR entropy. Exit depth when ``--exit_assignment requirement`` is chosen only
+    via ``find_min_exit_for_requirements`` using measured per-exit accuracy + these budgets.
+    """
+    profiles = [
+        {
+            "target_accuracy": 80.0,
+            "latency_budget_ms": 25.0,
+            "hardware_score": 0.3,
+            "throughput_priority": 0.8,
+            "task_num_classes": 2,
+        },
+        {
+            "target_accuracy": 85.0,
+            "latency_budget_ms": 40.0,
+            "hardware_score": 0.5,
+            "throughput_priority": 0.6,
+            "task_num_classes": 5,
+        },
+        {
+            "target_accuracy": 90.0,
+            "latency_budget_ms": 70.0,
+            "hardware_score": 0.9,
+            "throughput_priority": 0.3,
+            "task_num_classes": num_classes,
+        },
+    ]
+
+    return profiles[client_id % len(profiles)]
+
+
+def print_separator(char="=", length=80):
+    print(char * length)
+
+
+def print_client_analysis(
+    client_id,
+    train_loss,
+    train_acc,
+    eval_loss,
+    eval_acc,
+    num_samples,
+    assigned_exit,
+    complexity_score,
+    class_dist=None,
+    model_depth: int = DEPTH,
+):
+    print(f"  â”Œâ”€ Client {client_id}")
+    print(f"  â”‚  Samples: {num_samples}")
+    print(f"  â”‚  Assigned Exit: {assigned_exit}/{model_depth} | Data diagnostic (entropy/conf): {complexity_score:.4f}")
+    print(f"  â”‚  Training   â†’ Loss: {train_loss:.4f} | Accuracy: {train_acc:.2f}%")
+    print(f"  â”‚  Evaluation â†’ Loss: {eval_loss:.4f} | Accuracy: {eval_acc:.2f}%")
+    if class_dist:
+        classes = ", ".join([f"{k}:{v}" for k, v in sorted(class_dist.items())])
+        print(f"  â”‚  Class Distribution: {classes}")
+    print(f"  â””{'â”€' * 50}")
+
+
+def normalize_series(values):
+    values = np.array(values, dtype=np.float64)
+    if len(values) == 0:
+        return values
+    min_value = values.min()
+    max_value = values.max()
+    if np.isclose(max_value, min_value):
+        return np.zeros_like(values)
+    return (values - min_value) / (max_value - min_value)
+
+
+def compute_client_complexities(clients, global_weights, probe_exit):
+    profiles = []
+    for client in clients:
+        profile = client.compute_complexity_profile(global_weights, probe_exit=probe_exit)
+        profile["client_id"] = client.client_id
+        profiles.append(profile)
+
+    entropy_norm = normalize_series([profile["label_entropy"] for profile in profiles])
+    confidence_norm = normalize_series([1.0 - profile["mean_shallow_confidence"] for profile in profiles])
+
+    for idx, profile in enumerate(profiles):
+        composite = 0.65 * entropy_norm[idx] + 0.35 * confidence_norm[idx]
+        profile["normalized_entropy"] = float(entropy_norm[idx])
+        profile["normalized_low_confidence"] = float(confidence_norm[idx])
+        profile["complexity_score"] = float(composite)
+    return profiles
+
+
+def assign_client_exits(clients, complexity_profiles, policy, uniform_exit, model_depth: int):
+    if not clients:
+        return {}
+
+    uniform_exit = max(1, min(uniform_exit, model_depth))
+    exits = list(range(1, model_depth + 1))
+    assignments = {}
+    if policy == "uniform":
+        for client in clients:
+            assignments[client.client_id] = uniform_exit
+        return assignments
+
+    if policy == "full":
+        for client in clients:
+            assignments[client.client_id] = model_depth
+        return assignments
+
+    reverse = policy == "inverse"
+    ranked_profiles = sorted(complexity_profiles, key=lambda profile: profile["complexity_score"], reverse=reverse)
+
+    if len(ranked_profiles) == 1:
+        assignments[ranked_profiles[0]["client_id"]] = exits[-1]
+        return assignments
+
+    for rank, profile in enumerate(ranked_profiles):
+        mapped_idx = int(round(rank * (len(exits) - 1) / (len(ranked_profiles) - 1)))
+        assignments[profile["client_id"]] = exits[mapped_idx]
+
+    return assignments
+
+
+def assign_client_exits_by_requirements(clients, global_weights):
+    assignments = {}
+    assignment_details = {}
+    for client in clients:
+        selected_exit, details = client.find_min_exit_for_requirements(global_weights)
+        assignments[client.client_id] = selected_exit
+        details = dict(details)
+        details["mode"] = "requirement"
+        assignment_details[client.client_id] = details
+    return assignments, assignment_details
+
+
+def compute_exit_assignments(
+    clients,
+    global_weights,
+    complexity_profiles,
+    exit_assignment,
+    allocation_policy,
+    uniform_exit,
+    min_exit=1,
+    model_depth: int = DEPTH,
+):
+    """Dispatch exit selection: requirement-aware, complexity-ranked, or fixed uniform/full; then apply min_exit floor."""
+    uniform_exit = max(1, min(int(uniform_exit), model_depth))
+
+    if exit_assignment == "uniform":
+        assignments = {c.client_id: uniform_exit for c in clients}
+        details = {c.client_id: {"mode": "uniform", "selected_exit": uniform_exit} for c in clients}
+    elif exit_assignment == "full":
+        assignments = {c.client_id: model_depth for c in clients}
+        details = {c.client_id: {"mode": "full", "selected_exit": model_depth} for c in clients}
+    elif exit_assignment == "complexity":
+        assignments = assign_client_exits(
+            clients,
+            complexity_profiles,
+            policy=allocation_policy,
+            uniform_exit=uniform_exit,
+            model_depth=model_depth,
+        )
+        details = {
+            cid: {
+                "mode": "complexity",
+                "policy": allocation_policy,
+                "selected_exit": exit_idx,
+            }
+            for cid, exit_idx in assignments.items()
+        }
+    else:
+        assignments, details = assign_client_exits_by_requirements(clients, global_weights)
+
+    before_floor = dict(assignments)
+    assignments = apply_min_exit_floor(before_floor, min_exit, model_depth)
+    for cid, e_new in assignments.items():
+        det = details.setdefault(cid, {})
+        e_old = before_floor[cid]
+        det["selected_exit"] = e_new
+        if min_exit > 1 and e_new != e_old:
+            det["pre_min_exit_floor"] = e_old
+            det["min_exit_floor"] = min_exit
+
+    return assignments, details
+
+
+def print_assignment_table(clients, exit_assignment="requirement"):
+    print_separator("-")
+    title = {
+        "requirement": "CLIENT EXIT ASSIGNMENT (requirement + data metrics)",
+        "complexity": "CLIENT EXIT ASSIGNMENT (complexity-ranked)",
+        "uniform": "CLIENT EXIT ASSIGNMENT (uniform)",
+        "full": "CLIENT EXIT ASSIGNMENT (full depth)",
+    }.get(exit_assignment, "CLIENT EXIT ASSIGNMENT")
+    print(title)
+    print_separator("-")
+    print("  Client | Samples | TargetAcc | Latency | HW   | Entropy | Conf. | Score  | Exit")
+    print("  " + "-" * 88)
+
+    for client in sorted(clients, key=lambda c: c.client_id):
+        stats = client.complexity_breakdown
+        req = client.get_requirement_profile()
+
+        print(
+            f"  {client.client_id:6d} | "
+            f"{client.num_samples:7d} | "
+            f"{req.get('target_accuracy', 0.0):9.1f} | "
+            f"{req.get('latency_budget_ms', 0.0):7.1f} | "
+            f"{req.get('hardware_score', 0.0):4.2f} | "
+            f"{stats.get('label_entropy', 0.0):7.4f} | "
+            f"{stats.get('mean_shallow_confidence', 0.0):5.3f} | "
+            f"{client.complexity_score:6.4f} | "
+            f"{client.assigned_exit:4d}"
+        )
+
+
+
+def save_results_log(path, results_log):
+    if not path:
+        return
+    import os
+    out_dir = os.path.dirname(path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w") as f:
+        json.dump(results_log, f, indent=2, default=str)
+    os.replace(tmp_path, path)
+
+def summarize_client_metrics(client_metrics):
+    if not client_metrics:
+        return {"mean_accuracy": 0.0, "worst_accuracy": 0.0}
+    accuracies = [metrics["accuracy"] for metrics in client_metrics.values()]
+    return {"mean_accuracy": float(sum(accuracies) / len(accuracies)), "worst_accuracy": float(min(accuracies))}
+
+
+
+
+def state_dict_size_mb(state_dict):
+    """Approximate size of a PyTorch state_dict in megabytes."""
+    total_bytes = 0
+    for tensor in state_dict.values():
+        if torch.is_tensor(tensor):
+            total_bytes += tensor.numel() * tensor.element_size()
+    return total_bytes / (1024 ** 2)
+
+
+def find_convergence_round(rounds, patience=5, min_delta=0.1):
+    """
+    Estimate the communication round where global accuracy converged.
+
+    Convergence is defined as `patience` consecutive rounds without an
+    improvement larger than `min_delta` percentage points.
+    """
+    if not rounds:
+        return None
+
+    best = -1.0
+    wait = 0
+    for item in rounds:
+        acc = float(item.get("global_acc", 0.0))
+        if acc > best + min_delta:
+            best = acc
+            wait = 0
+        else:
+            wait += 1
+
+        if wait >= patience:
+            return int(item.get("round"))
+
+    return int(rounds[-1].get("round"))
+
+
+def average_round_time(rounds):
+    if not rounds:
+        return 0.0
+    return float(sum(r.get("round_time_sec", 0.0) for r in rounds) / len(rounds))
+
+
+def total_transmitted_mb(rounds):
+    return float(sum(r.get("transmitted_mb", 0.0) for r in rounds))
+
+
+def should_stop_early(results_log, current_acc, round_number, args):
+    """Return (should_stop, reason) for target-accuracy or convergence-based early stopping."""
+    if round_number < args.early_stop_min_rounds:
+        return False, ""
+
+    if args.early_stop_acc > 0 and current_acc >= args.early_stop_acc:
+        return True, (
+            f"target accuracy reached: {current_acc:.2f}% >= "
+            f"{args.early_stop_acc:.2f}%"
+        )
+
+    if args.convergence_patience > 0 and len(results_log.get("rounds", [])) >= args.convergence_patience + 1:
+        conv_round = find_convergence_round(
+            results_log["rounds"],
+            patience=args.convergence_patience,
+            min_delta=args.convergence_min_delta,
+        )
+        if conv_round is not None and int(conv_round) < int(round_number):
+            return True, (
+                f"convergence detected at round {conv_round} "
+                f"(patience={args.convergence_patience}, "
+                f"min_delta={args.convergence_min_delta})"
+            )
+
+    return False, ""
+
+
+def main():
+    args = get_args()
+    set_seed(args.seed)
+
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif torch.backends.mps.is_available():
+            device = torch.device("mps")
+        else:
+            device = torch.device("cpu")
+    else:
+        device = torch.device(args.device)
+
+    ds_cfg = get_dataset_config(args.dataset)
+    num_classes = ds_cfg["num_classes"]
+    class_names = ds_cfg["class_names"]
+
+    print_separator()
+    print(f"  FEDERATED LEARNING - {args.dataset.upper()} EXPERIMENT")
+    print_separator()
+    print(f"\nDevice: {device}  |  Clients: {args.num_users}  |  Classes: {num_classes}")
+    print(f"Partition: {args.partition_strategy}  |  IID flag: {args.iid}  |  random_ratio: {args.random_ratio}  |  dirichlet_alpha: {args.dirichlet_alpha}")
+    print(f"Exit assignment: {args.exit_assignment}  |  allocation_policy (complexity only): {args.allocation_policy}")
+    print(
+        f"Min exit floor: {args.min_exit}  |  Full-depth every: {args.full_depth_every} rounds "
+        f"|  Always-full clients: {args.always_full_clients or 'none'}"
+    )
+    print(f"Warmup full-depth rounds: {args.warmup_full_rounds} (0 = off)")
+    print(f"LR: {args.lr}  |  Schedule: {args.lr_schedule}")
+    print(f"FedProx mu: {args.fedprox_mu}  |  Server Momentum: {args.server_momentum}")
+    print(f"Self-Distillation: weight={args.distill_weight}, temp={args.distill_temp}")
+    print(
+        f"ViT: dim={args.embed_dim} depth={args.depth} heads={args.num_heads} mlp_drop={args.mlp_drop}  |  "
+        f"RandAugment: {args.use_randaugment}  |  Mixup: {args.mixup_alpha}  |  CutMix: {args.cutmix_alpha}  |  "
+        f"DropPath: {args.drop_path}"
+    )
+    print()
+
+    print(f"Loading {args.dataset.upper()} dataset...")
+    trainset, testset = load_data(
+        root=args.data_root,
+        use_augmentation=True,
+        dataset_name=args.dataset,
+        use_randaugment=args.use_randaugment,
+    )
+    # Same underlying sample order as trainset; no random augs so difficulty / splits are stable.
+    partition_trainset, _ = load_data(
+        root=args.data_root,
+        use_augmentation=False,
+        dataset_name=args.dataset,
+        use_randaugment=False,
+    )
+
+    print(f"Partitioning data among {args.num_users} clients (no-augmentation view for indices only)...")
+    user_groups, partition_metadata = partition_data(
+        partition_trainset,
+        args.num_users,
+        iid=args.iid,
+        seed=args.seed,
+        return_metadata=True,
+        num_classes=num_classes,
+        strategy=args.partition_strategy,
+        random_ratio=args.random_ratio,
+        dirichlet_alpha=args.dirichlet_alpha,
+    )
+
+    vit_cfg = {
+        "embed_dim": args.embed_dim,
+        "depth": args.depth,
+        "num_heads": args.num_heads,
+        "mlp_dropout": args.mlp_drop,
+    }
+    depth = args.depth
+
+    server = Server(
+        device=device,
+        drop_path_rate=args.drop_path,
+        num_classes=num_classes,
+        server_momentum=args.server_momentum,
+        attn_drop_rate=args.attn_drop,
+        embed_dim=args.embed_dim,
+        depth=args.depth,
+        num_heads=args.num_heads,
+        mlp_dropout=args.mlp_drop,
+    )
+
+    clients = []
+    print_separator("-")
+    print("INITIALIZING CLIENTS")
+    print_separator("-")
+
+    for i in range(args.num_users):
+        client = Client(
+            i,
+            trainset,
+            user_groups[i],
+            device=device,
+            partition_profile=partition_metadata.get(i, {}),
+            num_classes=num_classes,
+            requirements=build_client_requirements(i, num_classes),
+            vit_config=vit_cfg,
+        )
+        clients.append(client)
+        tier = partition_metadata.get(i, {}).get("tier", "unknown")
+        print(f"  Client {i}: {client.num_samples} samples | tier={tier}")
+
+    print()
+
+    complexity_profiles = compute_client_complexities(clients, server.get_weights(), probe_exit=args.probe_exit)
+    exit_assignments, exit_assignment_details = compute_exit_assignments(
+        clients,
+        server.get_weights(),
+        complexity_profiles,
+        exit_assignment=args.exit_assignment,
+        allocation_policy=args.allocation_policy,
+        uniform_exit=args.uniform_exit,
+        min_exit=args.min_exit,
+        model_depth=depth,
+    )
+
+    always_full_set = parse_always_full_clients(args.always_full_clients, args.num_users)
+
+    for client in clients:
+        profile = next(profile for profile in complexity_profiles if profile["client_id"] == client.client_id)
+
+        assign_details = exit_assignment_details.get(client.client_id, {})
+        profile["requirements"] = client.get_requirement_profile()
+        profile["exit_assignment"] = assign_details
+
+        client.set_assignment(
+            assigned_exit=exit_assignments[client.client_id],
+            complexity_score=profile["complexity_score"],
+            complexity_breakdown=profile,
+        )
+
+    print_assignment_table(clients, exit_assignment=args.exit_assignment)
+    print()
+
+    test_loader = DataLoader(testset, batch_size=128, shuffle=False)
+
+    print_separator()
+    print("STARTING FEDERATED TRAINING")
+    print_separator()
+
+    current_lr = args.lr
+    best_accuracy = 0.0
+    results_log = {"args": vars(args), "rounds": [], "final": {}}
+
+    for round_idx in range(args.rounds):
+        round_start_time = time.time()
+        global_weights = server.get_weights()
+
+        m = max(int(args.frac * args.num_users), 1)
+        idxs_users = np.random.choice(range(args.num_users), m, replace=False)
+
+        client_updates = []
+        local_losses = []
+        local_accs = []
+
+        print(f"\n{'=' * 80}")
+        print(f"  ROUND {round_idx + 1}/{args.rounds} | Learning Rate: {current_lr:.6f}")
+        print(f"{'=' * 80}")
+
+        full_depth_sync = args.full_depth_every > 0 and (round_idx + 1) % args.full_depth_every == 0
+        warmup_full = round_idx < args.warmup_full_rounds
+        if full_depth_sync:
+            print(f"\n  [Full-depth sync] All participating clients train full model this round (exit {depth}).")
+        if warmup_full and round_idx == 0 and args.warmup_full_rounds > 0:
+            print(
+                f"\n  [Warmup full-depth] Rounds 1â€“{args.warmup_full_rounds}: all clients train deepest exit "
+                f"(then assigned early-exit depths apply)."
+            )
+
+        print("\n  LOCAL TRAINING PHASE")
+        print("-" * 50)
+
+        round_client_stats = {}
+
+        for idx in tqdm(idxs_users, desc=f"Training Round {round_idx + 1}", leave=False):
+            client = clients[idx]
+            train_max = None
+            if warmup_full or full_depth_sync or idx in always_full_set:
+                train_max = depth - 1
+            update, loss, acc = client.train(
+                global_weights,
+                epochs=args.epochs,
+                batch_size=args.local_bs,
+                lr=current_lr,
+                momentum=args.momentum,
+                weight_decay=args.weight_decay,
+                mixup_alpha=args.mixup_alpha,
+                cutmix_alpha=args.cutmix_alpha,
+                cutmix_prob=args.cutmix_prob,
+                warmup_epochs=args.warmup_epochs,
+                drop_path_rate=args.drop_path,
+                mu=args.fedprox_mu,
+                distill_weight=args.distill_weight,
+                distill_temp=args.distill_temp,
+                lr_schedule=args.lr_schedule,
+                attn_drop_rate=args.attn_drop,
+                train_max_exit_idx=train_max,
+            )
+            client_updates.append(copy.deepcopy(update))
+            local_losses.append(loss)
+            local_accs.append(acc)
+
+            round_client_stats[idx] = {
+                "train_loss": loss,
+                "train_acc": acc,
+                "num_samples": client.num_samples,
+                "assigned_exit": client.assigned_exit,
+                "complexity_score": client.complexity_score,
+            }
+
+        _, coverage_stats = server.aggregate(client_updates)
+
+        round_time_sec = time.time() - round_start_time
+        model_mb = state_dict_size_mb(global_weights)
+        transmitted_mb = model_mb * len(idxs_users) * 2  # server->clients + clients->server
+
+        just_finished_warmup = (
+            args.warmup_full_rounds > 0 and (round_idx + 1) == args.warmup_full_rounds and round_idx < args.rounds - 1
+        )
+
+        if just_finished_warmup:
+            print(
+                f"\n  [Post-warmup Re-assignment] Round {round_idx + 1}: re-computing exits after full-depth warmup..."
+            )
+            complexity_profiles = compute_client_complexities(clients, server.get_weights(), probe_exit=args.probe_exit)
+            exit_assignments, exit_assignment_details = compute_exit_assignments(
+                clients,
+                server.get_weights(),
+                complexity_profiles,
+                exit_assignment=args.exit_assignment,
+                allocation_policy=args.allocation_policy,
+                uniform_exit=args.uniform_exit,
+                min_exit=args.min_exit,
+                model_depth=depth,
+            )
+            for client in clients:
+                profile = next(p for p in complexity_profiles if p["client_id"] == client.client_id)
+                assign_details = exit_assignment_details.get(client.client_id, {})
+                profile["requirements"] = client.get_requirement_profile()
+                profile["exit_assignment"] = assign_details
+                client.set_assignment(
+                    assigned_exit=exit_assignments[client.client_id],
+                    complexity_score=profile["complexity_score"],
+                    complexity_breakdown=profile,
+                )
+            print_assignment_table(clients, exit_assignment=args.exit_assignment)
+
+        if (
+            not just_finished_warmup
+            and args.reassign_interval > 0
+            and (round_idx + 1) % args.reassign_interval == 0
+            and round_idx < args.rounds - 1
+        ):
+            print(f"\n  [Dynamic Re-assignment] Round {round_idx + 1}: re-computing client complexities...")
+            complexity_profiles = compute_client_complexities(clients, server.get_weights(), probe_exit=args.probe_exit)
+            exit_assignments, exit_assignment_details = compute_exit_assignments(
+                clients,
+                server.get_weights(),
+                complexity_profiles,
+                exit_assignment=args.exit_assignment,
+                allocation_policy=args.allocation_policy,
+                uniform_exit=args.uniform_exit,
+                min_exit=args.min_exit,
+                model_depth=depth,
+            )
+            for client in clients:
+                profile = next(p for p in complexity_profiles if p["client_id"] == client.client_id)
+                assign_details = exit_assignment_details.get(client.client_id, {})
+                profile["requirements"] = client.get_requirement_profile()
+                profile["exit_assignment"] = assign_details
+                client.set_assignment(
+                    assigned_exit=exit_assignments[client.client_id],
+                    complexity_score=profile["complexity_score"],
+                    complexity_breakdown=profile,
+                )
+            print_assignment_table(clients, exit_assignment=args.exit_assignment)
+
+        print("\n  PER-CLIENT ANALYSIS (After Aggregation)")
+        print("-" * 50)
+
+        for idx in sorted(round_client_stats.keys()):
+            client = clients[idx]
+            eval_loss, eval_acc = client.evaluate(server.get_weights())
+            class_dist = get_class_distribution(trainset, user_groups[idx])
+
+            print_client_analysis(
+                client_id=idx,
+                train_loss=round_client_stats[idx]["train_loss"],
+                train_acc=round_client_stats[idx]["train_acc"],
+                eval_loss=eval_loss,
+                eval_acc=eval_acc,
+                num_samples=round_client_stats[idx]["num_samples"],
+                assigned_exit=client.assigned_exit,
+                complexity_score=client.complexity_score,
+                class_dist=class_dist,
+                model_depth=depth,
+            )
+
+        test_loss, test_acc, per_class_acc = server.evaluate(test_loader, class_names=class_names)
+
+        if test_acc > best_accuracy:
+            best_accuracy = test_acc
+
+        avg_train_loss = sum(local_losses) / len(local_losses)
+        avg_train_acc = sum(local_accs) / len(local_accs)
+        participating_metrics = server.evaluate_on_clients([clients[idx] for idx in idxs_users])
+        client_summary = summarize_client_metrics(participating_metrics)
+        per_exit_metrics = server.evaluate_per_exit(test_loader)
+
+        print("\n  GLOBAL MODEL EVALUATION")
+        print("-" * 50)
+        print(f"  Average Training Loss: {avg_train_loss:.4f}")
+        print(f"  Average Training Accuracy: {avg_train_acc:.2f}%")
+        print("  â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€")
+        print(f"  Global Test Loss: {test_loss:.4f}")
+        print(f"  Global Test Accuracy: {test_acc:.2f}%")
+        print(f"  Mean Client Accuracy (@assigned exits): {client_summary['mean_accuracy']:.2f}%")
+        print(f"  Worst Client Accuracy (@assigned exits): {client_summary['worst_accuracy']:.2f}%")
+        print(f"  Best Accuracy So Far: {best_accuracy:.2f}%")
+        deep_keys = [
+            key for key, contributors in coverage_stats.items() if key.startswith("blocks.") and contributors > 0
+        ]
+        print(f"  Updated Parameter Tensors This Round: {sum(1 for c in coverage_stats.values() if c > 0)}")
+        print(f"  Deep Block Coverage Entries: {len(deep_keys)}")
+        print(f"  Model Size: {model_mb:.2f} MB")
+        print(f"  Transmitted Data This Round: {transmitted_mb:.2f} MB")
+        print(f"  Training Time This Round: {round_time_sec:.2f} sec")
+
+        if num_classes <= 20:
+            print("\n  PER-CLASS ACCURACY")
+            print("-" * 50)
+            for class_name, class_acc in per_class_acc.items():
+                bar = "â–ˆ" * int(class_acc / 5) + "â–‘" * (20 - int(class_acc / 5))
+                print(f"  {class_name:12s} â”‚{bar}â”‚ {class_acc:.1f}%")
+
+        print("\n  GLOBAL PER-EXIT DIAGNOSTIC")
+        print("-" * 50)
+        for exit_idx, metrics in per_exit_metrics.items():
+            print(f"  Exit {exit_idx}: Loss={metrics['loss']:.4f} | Accuracy={metrics['accuracy']:.2f}%")
+
+        server.evaluate_adaptive(test_loader)
+
+        client_eval_metrics = {}
+        for idx in idxs_users:
+            eval_loss, eval_acc = clients[idx].evaluate(server.get_weights())
+            client_eval_metrics[idx] = {
+                "loss": eval_loss,
+                "accuracy": eval_acc,
+                "assigned_exit": clients[idx].assigned_exit,
+                "complexity_score": clients[idx].complexity_score,
+            }
+
+        server.save_round_stats(round_idx, test_acc, test_loss, client_eval_metrics, per_class_acc)
+
+        results_log["rounds"].append(
+            {
+                "round": round_idx + 1,
+                "global_acc": test_acc,
+                "global_loss": test_loss,
+                "mean_client_acc": client_summary["mean_accuracy"],
+                "worst_client_acc": client_summary["worst_accuracy"],
+                "best_acc_so_far": best_accuracy,
+                "lr": current_lr,
+                "round_time_sec": round_time_sec,
+                "participating_clients": int(len(idxs_users)),
+                "model_size_mb": model_mb,
+                "transmitted_mb": transmitted_mb,
+                "per_exit": {str(k): v for k, v in per_exit_metrics.items()},
+                "client_metrics": {str(k): v for k, v in client_eval_metrics.items()},
+            }
+        )
+
+        should_stop, stop_reason = should_stop_early(
+            results_log=results_log,
+            current_acc=test_acc,
+            round_number=round_idx + 1,
+            args=args,
+        )
+
+        if should_stop:
+            print("\n" + "=" * 80)
+            print("  EARLY STOPPING TRIGGERED")
+            print("=" * 80)
+            print(f"  Round: {round_idx + 1}")
+            print(f"  Reason: {stop_reason}")
+            print(f"  Latest Global Accuracy: {test_acc:.2f}%")
+            print(f"  Best Accuracy So Far: {best_accuracy:.2f}%")
+            print("=" * 80)
+
+            results_log["final"] = {
+                "status": "early_stopped",
+                "completed_rounds": round_idx + 1,
+                "stopped_round": round_idx + 1,
+                "stop_reason": stop_reason,
+                "best_accuracy": best_accuracy,
+                "latest_global_accuracy": test_acc,
+                "latest_global_loss": test_loss,
+                "convergence_round": find_convergence_round(
+                    results_log["rounds"],
+                    patience=max(1, args.convergence_patience) if args.convergence_patience > 0 else 5,
+                    min_delta=args.convergence_min_delta,
+                ),
+                "total_transmitted_mb": total_transmitted_mb(results_log["rounds"]),
+                "avg_round_time_sec": average_round_time(results_log["rounds"]),
+            }
+            if args.save_results:
+                save_results_log(args.save_results, results_log)
+            break
+
+        if args.save_results:
+            results_log["final"] = {
+                "status": "in_progress",
+                "completed_rounds": round_idx + 1,
+                "best_accuracy": best_accuracy,
+                "latest_global_accuracy": test_acc,
+                "latest_global_loss": test_loss,
+                "convergence_round": find_convergence_round(results_log["rounds"]),
+                "total_transmitted_mb": total_transmitted_mb(results_log["rounds"]),
+                "avg_round_time_sec": average_round_time(results_log["rounds"]),
+            }
+            save_results_log(args.save_results, results_log)
+        current_lr *= args.lr_decay
+
+    # â”€â”€â”€ Final Summary â”€â”€â”€
+    print("\n")
+    print_separator("=")
+    print("  TRAINING COMPLETE - FINAL SUMMARY")
+    print_separator("=")
+
+    final_loss, final_acc, final_per_class = server.evaluate(test_loader, class_names=class_names)
+    final_client_metrics = server.evaluate_on_clients(clients)
+    final_client_summary = summarize_client_metrics(final_client_metrics)
+    final_per_exit = server.evaluate_per_exit(test_loader)
+
+    print(f"\n  Final Global Test Accuracy (All {depth} Layers): {final_acc:.2f}%")
+    print(f"  Final Global Test Loss: {final_loss:.4f}")
+    print(f"  Final Mean Client Accuracy (@assigned exits): {final_client_summary['mean_accuracy']:.2f}%")
+    print(f"  Final Worst Client Accuracy (@assigned exits): {final_client_summary['worst_accuracy']:.2f}%")
+    print(f"  Best Accuracy Achieved: {best_accuracy:.2f}%")
+
+    print("\n  EARLY EXIT INFERENCE COMPARISON")
+    print("-" * 50)
+    for thresh in [0.5, 0.6, 0.7, 0.8, 0.9]:
+        server.evaluate_adaptive(test_loader, threshold=thresh)
+
+    print("\n  FINAL PER-CLIENT ANALYSIS")
+    print("-" * 50)
+
+    for client in clients:
+        eval_loss, eval_acc = client.evaluate(server.get_weights())
+        class_dist = get_class_distribution(trainset, user_groups[client.client_id])
+        stats = client.get_stats()
+        exit_profile = client.evaluate_exit_profile(server.get_weights())
+
+        print(f"\nâ”Œâ”€ Client {client.client_id}")
+        print(f"â”‚  Total Samples: {client.num_samples}")
+        print(f"â”‚  Partition Tier: {stats['partition_profile'].get('tier', 'unknown')}")
+        print(f"â”‚  Assigned Exit: {client.assigned_exit}/{depth}")
+        print(f"â”‚  Complexity Score: {client.complexity_score:.4f}")
+        print(f"â”‚  Final Eval Accuracy: {eval_acc:.2f}%")
+        print(f"â”‚  Final Eval Loss: {eval_loss:.4f}")
+        if stats["train_acc_history"]:
+            print(
+                f"â”‚  Training Accuracy Progress: {stats['train_acc_history'][0]:.1f}% â†’ {stats['train_acc_history'][-1]:.1f}%"
+            )
+        if exit_profile:
+            profile_str = ", ".join([f"E{exit_idx}:{acc:.1f}%" for exit_idx, acc in exit_profile.items()])
+            print(f"â”‚  Exit Profile: {profile_str}")
+        print(f"â”‚  Class Distribution: {class_dist}")
+        print(f"â””{'â”€' * 50}")
+
+    print("\n  FINAL GLOBAL PER-EXIT DIAGNOSTIC")
+    print("-" * 50)
+    for exit_idx, metrics in final_per_exit.items():
+        print(f"  Exit {exit_idx}: Loss={metrics['loss']:.4f} | Accuracy={metrics['accuracy']:.2f}%")
+
+    if num_classes <= 20:
+        print("\n  FINAL PER-CLASS ACCURACY")
+        print("-" * 50)
+        for class_name, class_acc in final_per_class.items():
+            bar = "â–ˆ" * int(class_acc / 5) + "â–‘" * (20 - int(class_acc / 5))
+            status = "+" if class_acc >= 90 else " "
+            print(f"  {status} {class_name:12s} â”‚{bar}â”‚ {class_acc:.1f}%")
+
+    print("\n")
+    print(f"  Final accuracy: {final_acc:.2f}% (Best: {best_accuracy:.2f}%)")
+    if final_acc >= 90:
+        print("  SUCCESS: Achieved 90%+ accuracy!")
+    else:
+        print("  Suggestions:")
+        print("    - Increase --rounds (try 50-100)")
+        print("    - Increase --epochs (try 10)")
+        print("    - Try --use_randaugment for stronger augmentation")
+        print("    - Try --distill_weight 0.5 for self-distillation")
+        print("    - Try --fedprox_mu 0.01 for non-IID stability")
+        print("    - Try --server_momentum 0.9 for FedAvgM")
+
+    results_log["final"] = {
+        "global_accuracy": final_acc,
+        "global_loss": final_loss,
+        "best_accuracy": best_accuracy,
+        "mean_client_accuracy": final_client_summary["mean_accuracy"],
+        "worst_client_accuracy": final_client_summary["worst_accuracy"],
+        "convergence_round": find_convergence_round(results_log["rounds"]),
+        "total_transmitted_mb": total_transmitted_mb(results_log["rounds"]),
+        "avg_round_time_sec": average_round_time(results_log["rounds"]),
+        "per_exit": {str(k): v for k, v in final_per_exit.items()},
+        "client_metrics": {str(k): v for k, v in final_client_metrics.items()},
+    }
+
+    if args.save_results:
+        save_results_log(args.save_results, results_log)
+        print(f"\n  Results saved to {args.save_results}")
+
+    print_separator()
+
+
+if __name__ == "__main__":
+    main()
+
+
+

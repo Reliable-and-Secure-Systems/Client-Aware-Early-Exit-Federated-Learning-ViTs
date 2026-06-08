@@ -1,0 +1,110 @@
+{
+  "args": {
+    "dataset": "cifar100",
+    "data_root": "./data",
+    "rounds": 200,
+    "num_users": 3,
+    "frac": 1.0,
+    "epochs": 10,
+    "local_bs": 64,
+    "lr": 0.0005,
+    "lr_schedule": "cosine",
+    "lr_decay": 1.0,
+    "momentum": 0.9,
+    "weight_decay": 0.05,
+    "iid": true,
+    "partition_strategy": "random",
+    "random_ratio": 0.4,
+    "seed": 42,
+    "device": "cuda",
+    "mixup_alpha": 0.8,
+    "cutmix_alpha": 1.0,
+    "cutmix_prob": 0.5,
+    "drop_path": 0.05,
+    "attn_drop": 0.0,
+    "warmup_epochs": 1,
+    "exit_assignment": "full",
+    "allocation_policy": "complexity_deeper",
+    "uniform_exit": 3,
+    "probe_exit": 2,
+    "embed_dim": 256,
+    "depth": 6,
+    "num_heads": 4,
+    "mlp_drop": 0.0,
+    "use_randaugment": true,
+    "distill_weight": 0.1,
+    "distill_temp": 3.0,
+    "fedprox_mu": 0.0,
+    "server_momentum": 0.0,
+    "reassign_interval": 0,
+    "save_results": "sweep_results/cifar100_clients3_pretrained.json",
+    "min_exit": 1,
+    "full_depth_every": 0,
+    "always_full_clients": "",
+    "warmup_full_rounds": 10
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "global_acc": 10.45,
+      "global_loss": 3.8435991293267358,
+      "mean_client_acc": 9.560000207652154,
+      "worst_client_acc": 9.317813643727126,
+      "best_acc_so_far": 10.45,
+      "lr": 0.0005,
+      "per_exit": {
+        "1": {
+          "loss": 3.8793798835754396,
+          "accuracy": 10.26
+        },
+        "2": {
+          "loss": 3.865069111633301,
+          "accuracy": 10.32
+        },
+        "3": {
+          "loss": 3.856236162185669,
+          "accuracy": 10.33
+        },
+        "4": {
+          "loss": 3.8518384941101074,
+          "accuracy": 10.22
+        },
+        "5": {
+          "loss": 3.8538489334106445,
+          "accuracy": 10.02
+        },
+        "6": {
+          "loss": 3.843547390365601,
+          "accuracy": 10.45
+        }
+      },
+      "client_metrics": {
+        "0": {
+          "loss": 3.9386244504533434,
+          "accuracy": 9.275814483710326,
+          "assigned_exit": 6,
+          "complexity_score": 1.0
+        },
+        "1": {
+          "loss": 3.950987303972945,
+          "accuracy": 9.635807283854323,
+          "assigned_exit": 6,
+          "complexity_score": 0.0
+        },
+        "2": {
+          "loss": 3.942836416707553,
+          "accuracy": 9.564382575303013,
+          "assigned_exit": 6,
+          "complexity_score": 0.6179577089453538
+        }
+      }
+    }
+  ],
+  "final": {
+    "status": "in_progress",
+    "completed_rounds": 1,
+    "best_accuracy": 10.45,
+    "latest_global_accuracy": 10.45,
+    "latest_global_loss": 3.8435991293267358
+  }
+}

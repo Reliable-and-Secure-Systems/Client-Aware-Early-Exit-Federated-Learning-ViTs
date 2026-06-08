@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Downloaded datasets
+data/cifar-100-python/
+data/*.tar.gz
+data/cifar-10-batches-py/
+data/SVHN/
+data/FashionMNIST/
+
+# Experiment logs
+logs/
+*.log
+*.log~
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/

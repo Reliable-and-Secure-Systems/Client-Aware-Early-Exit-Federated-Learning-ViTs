@@ -1,0 +1,228 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{fontspec}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{setspace}
+\setmainfont{Times New Roman}
+\newcommand{\code}[1]{\texttt{#1}}
+\onehalfspacing
+
+\title{A Client-to-Early-Exit Framework for Federated Learning with Vision Transformers}
+\author{Technical Report on Motivation, Design Choices, and Literature Support}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report presents a framework for mapping client data complexity to early-exit locations in a federated learning system based on a Vision Transformer (ViT). The core idea is that each client should not necessarily train the full global model. Instead, each client is assigned a prefix subnet that ends at a specific early exit, so simpler clients train shallower subnetworks and more complex clients train deeper ones. The design is motivated by three lines of literature: model-heterogeneous federated learning, heterogeneity-aware subnet allocation, and early exiting in Transformers and Vision Transformers. In addition to presenting the framework, this report explains the rationale behind each major design decision and distinguishes clearly between choices directly supported by prior work and choices introduced here as problem-specific adaptations.
+\end{abstract}
+
+\section{Introduction}
+Classical federated learning typically assumes that all clients train the same model architecture and differ only in their local data. In practice, however, this assumption can be limiting not only because clients differ in system capability, but also because their local data may have very different levels of statistical complexity. Some clients may contain relatively simple patterns and therefore may not require the full capacity of a deep model, while others may need deeper representations to achieve satisfactory performance.
+
+The main idea of this work is to allocate model capacity according to \textbf{client data complexity} rather than using a one-model-fits-all strategy. If a client can be adequately served by a shallow early exit, then that client should only receive and train the corresponding shallow prefix of the model. Conversely, clients with more complex data should be allowed to train deeper prefixes of the same global model. This leads naturally to a federated learning framework in which the global model remains complete, while each client trains only a client-specific subnet extracted from it.
+
+\section{Related Work}
+\subsection{Model-Heterogeneous Federated Learning}
+The idea that local client models do not need to be identical to the global model is well established in model-heterogeneous federated learning. \emph{HeteroFL} shows that clients can train local subnetworks of varying computational complexity while still contributing to a single global model \cite{heterofl}. This result is foundational for the present work because it justifies the claim that a client does not need to own or optimize the entire global architecture.
+
+\emph{FedRolex} further develops the idea of sub-model extraction in heterogeneous FL and shows that when clients train smaller models than the server model, care must be taken so that different regions of the global model are trained in a balanced way over time \cite{fedrolex}. This is especially relevant when only subsets of parameters are updated by any individual client.
+
+\emph{ScaleFL} extends this line of work by explicitly adapting model size along both width and depth dimensions and by leveraging early exits for resource-adaptive federated learning \cite{scalefl}. As a result, the use of early exits to define client-specific local models in FL is strongly supported by prior literature.
+
+\subsection{Data-Aware Subnet Allocation}
+The primary conceptual inspiration for this project comes from the HASA paper provided for this work \cite{hasa}. HASA asks whether model capacity can be allocated under a fixed training budget according to statistical heterogeneity in client data rather than solely according to device capability. The key idea is to compute a train-only heterogeneity score for each client and then map that score to a subnet allocation.
+
+It is important to note that HASA performs \emph{width-based} subnet allocation. In contrast, the present framework reinterprets the same principle as a \textbf{depth-based allocation} strategy. Instead of giving different clients different width ratios, we give them different early-exit depths. Thus, the intellectual basis of the method comes from HASA, while the actual form of the allocation is a targeted adaptation for the early-exit ViT setting.
+
+\subsection{Early Exiting in Transformers and Vision Transformers}
+Early exiting was classically explored in deep neural networks through internal branches, as in \emph{BranchyNet} \cite{branchynet}. In Transformer-based NLP models, \emph{DeeBERT} and \emph{BERxiT} show that classifiers can be attached to intermediate Transformer layers so that easier samples can exit earlier, improving the efficiency-accuracy trade-off \cite{deebert,berxit}. These works are highly relevant conceptually because they show that, in Transformer architectures, natural exit points are aligned with the boundaries of Transformer layers.
+
+In the Vision Transformer domain, \emph{LGViT} explicitly studies early exiting for ViTs and demonstrates that early exiting is a valid approach for balancing efficiency and accuracy in vision Transformers \cite{lgvit}. This provides direct support for using early exits inside a ViT backbone in the present framework.
+
+\section{Problem Formulation}
+Assume a global ViT model with $E$ Transformer blocks and $E$ corresponding early exits, together with $K$ federated clients. The objective is to assign each client $i$ a depth $e_i$ such that:
+\begin{itemize}
+    \item client $i$ only receives and trains the model parameters up to exit $e_i$;
+    \item layers and exit heads beyond $e_i$ are not part of that client's local model, are not used in forward computation, and are not updated by that client;
+    \item the server still maintains the full global model, including all Transformer blocks and all early exits.
+\end{itemize}
+
+The assignment $e_i$ is determined by a client complexity estimate derived from train-only local data statistics. Clients with simpler data are mapped to shallower exits, while clients with more complex data are mapped to deeper exits.
+
+\section{Justification of the Main Design Choices}
+\subsection{Why does the global model remain complete?}
+In model-heterogeneous federated learning, the global model acts as the shared supernet or reference model from which local client subnetworks are extracted \cite{heterofl,fedrolex}. If the server model were not complete, it would be impossible to define consistent client-specific subnetworks at different depths. Therefore, the global model must remain complete in order to support extraction, aggregation, and analysis across all early exits.
+
+\subsection{Why does each client receive only a prefix subnet?}
+This decision is supported by two complementary arguments. First, the model-heterogeneous FL literature shows that clients do not need to train identical architectures \cite{heterofl,fedrolex,scalefl}. Second, HASA argues that capacity should be allocated according to client heterogeneity under a constrained budget \cite{hasa}. Therefore, if a client can be adequately served by a shallow subnet, assigning deeper layers to that client is not necessarily beneficial and may be inefficient from a training-budget perspective.
+
+\subsection{Why are early exits placed after Transformer blocks?}
+This is one of the most important design decisions and should be justified carefully. In the standard Vision Transformer architecture, the image is first converted into a sequence of patch tokens by the patch embedding module, and the model depth is then built by stacking Transformer blocks \cite{vit}. Therefore, if one wants to control representational depth, the natural boundaries are the outputs of the Transformer blocks.
+
+In other words, unlike in convolutional neural networks, the phrase ``after the second convolution'' is not a precise way to define depth in a ViT. In ViT, the patch embedding convolution mainly serves tokenization, while semantic refinement happens across the Transformer blocks. For that reason, placing early exits after each Transformer block is consistent with the original ViT architecture \cite{vit}, with early exiting in Transformers such as \emph{DeeBERT} and \emph{BERxiT} \cite{deebert,berxit}, and with ViT-specific early-exit work such as \emph{LGViT} \cite{lgvit}.
+
+\subsection{Why use a train-only complexity score?}
+HASA explicitly argues that the client heterogeneity score should be computed from train-only statistics in order to avoid evaluation leakage and to make the assignment available before federated training begins \cite{hasa}. The present framework follows the same principle: every client is assigned to an exit before round one using only local training data.
+
+\subsection{Why define the complexity score using label entropy and shallow-exit confidence?}
+The high-level idea is borrowed from HASA: compute a heterogeneity or complexity score and map it to a subnet allocation \cite{hasa}. However, the exact score used in this implementation is not copied directly from HASA. In the original paper, the main score is based on Jensen--Shannon divergence between local and global token distributions in a language modeling setting. In the present ViT and early-exit setting, the score is implemented using a combination of \textbf{local label entropy} and \textbf{confidence at shallow exits}.
+
+The rationale is as follows:
+\begin{itemize}
+    \item higher entropy usually indicates more diverse local data and therefore potentially greater representational demand;
+    \item lower confidence at shallow exits suggests that early features are insufficient for that client, which implies a need for greater depth.
+\end{itemize}
+
+Thus, the idea is literature-supported, but the exact scoring function should be presented honestly as a \textbf{problem-specific adaptation} for mapping client data complexity to model depth.
+
+\subsection{Why is mask-aware aggregation necessary?}
+Once clients no longer train all parameters, plain FedAvg becomes conceptually inappropriate. If a client only trains up to exit 2, that client should not influence the average of parameters belonging to deeper Transformer blocks. Otherwise, deeper parameters would be diluted by clients that never updated them.
+
+This logic is consistent with the broader heterogeneous FL literature \cite{fedrolex} and is also directly aligned with the discussion in the HASA manuscript, especially in the CIFAR-10 study where masked aggregation is introduced for parameters that are only updated by subsets of clients \cite{hasa}. Therefore, this project uses mask-aware aggregation so that each parameter is averaged only across the clients that actually trained it.
+
+\subsection{Why were clients constructed as easy, medium, and hard tiers?}
+This part should be presented as an experimental design choice rather than as a direct replication of a specific paper. The purpose was to create meaningful differences in client data complexity so that the relationship between client complexity and assigned early-exit depth becomes observable. If closer alignment with standard FL benchmarks is needed in the future, this mechanism can be replaced by Dirichlet-based non-IID partitioning, which is common in the FL literature and also used in the CIFAR-10 study discussed in HASA \cite{hasa}.
+
+\section{Proposed Framework}
+The overall procedure can be summarized in the following steps:
+\begin{enumerate}
+    \item Partition the training data across clients so that clients exhibit different levels of complexity.
+    \item Compute a train-only complexity score for each client from local data.
+    \item Rank clients according to the complexity score.
+    \item Map each client rank to an early-exit depth.
+    \item Give each client only the model prefix up to its assigned exit.
+    \item Train each client locally only on that prefix subnet.
+    \item Aggregate only the parameters that were actually updated by the relevant clients.
+    \item Keep the server model complete so that all exits remain analyzable throughout training.
+\end{enumerate}
+
+\section{Implementation Changes in the Final Version}
+The final implementation changes can be summarized very simply: the project was transformed from a setup in which \emph{all clients trained the full model and early exits were used only at inference time} into a setup in which \emph{each client trains only the prefix of the model up to its assigned early exit}. In the new system, deeper layers do not practically exist for a shallow client, the server still keeps the full model, and the client-to-exit assignment is driven by the complexity of each client's data.
+
+\subsection{System Logic After the Changes}
+Assume there are six clients and six exits. If a client is assigned to exit 1, it only trains the patch embedding, Transformer block 1, and exit head 1. If a client is assigned to exit 2, it only trains the model up to block 2 and exit head 2. If a client is assigned to exit 6, it effectively receives the deepest subnet. Therefore, once a client is assigned to a given exit, parameters beyond that boundary are no longer part of that client's local model.
+
+One important clarification is required for Vision Transformers. In a ViT, it is not technically accurate to describe the exits as being placed ``after the second convolution'' in the same sense as in a CNN, because the main convolution in this architecture is only used for patch embedding. For that reason, the exits were placed after Transformer blocks rather than before the attention stack. Concretely, exit 1 is after block 1, exit 2 is after block 2, and so on until exit 6 after block 6. This is conceptually appropriate because some clients may not need deeper attention-based processing, while others may benefit from it.
+
+\subsection{Changes in \code{models/vit.py}}
+The core idea was implemented in \code{models/vit.py}. Previously, the model always executed all six Transformer blocks. In the final version, a new function named \code{forward\_until\_exit(...)} was introduced so that the model can stop at a specified exit and return only the logits up to that boundary. This is the mechanism that makes prefix-only local training possible.
+
+In addition, three utilities were added. The function \code{covered\_parameter\_names(...)} determines exactly which parameters belong to the active subnet for a given client. The function \code{active\_state\_dict(...)} returns only those active parameters, which is important when a client sends its local update back to the server. The function \code{trainable\_parameters(...)} ensures that only the parameters inside the assigned subnet are marked as trainable. Finally, \code{EarlyExitLoss} was modified so that it can compute loss only up to a specified \code{max\_exit}. In summary, the model can now execute and optimize a true subnet ending at a client-specific exit.
+
+\subsection{Changes in \code{src/client.py}}
+The client behavior was redesigned in \code{src/client.py}. The \code{Client} class now stores the fields \code{assigned\_exit}, \code{complexity\_score}, \code{complexity\_breakdown}, and \code{partition\_profile}. These additions make it possible to associate each client with both a model boundary and a train-only estimate of data difficulty.
+
+The \code{train()} function was changed so that a client no longer trains the full model. Instead, it first determines its local maximum exit, then builds an optimizer only over the parameters returned by \code{model.trainable\_parameters(max\_exit)}, and runs the forward pass through \code{model.forward\_until\_exit(...)}. This means that the client never touches deeper layers outside its assigned subnet.
+
+The output of \code{train()} was also changed. Instead of returning a full model state, the client now returns only the active subnet weights, the list of covered parameter names, the number of local samples, and the assigned exit. This is what enables mask-aware aggregation on the server side.
+
+Additional analysis functions were introduced as well. The \code{evaluate()} function was changed so that each client is evaluated at its assigned exit rather than always at the deepest exit. The function \code{evaluate\_exit\_profile()} reports how the client's local accuracy changes across the exits available inside its boundary. The function \code{compute\_complexity\_profile()} estimates a client complexity score. In the current version, the final score is built mainly from two signals: local label entropy and low shallow-exit confidence. Class imbalance is also computed and stored, but at this stage it is logged as metadata rather than being directly weighted in the final score.
+
+\subsection{Changes in \code{src/server.py}}
+The main change in \code{src/server.py} is that aggregation is no longer plain FedAvg over the entire parameter set. Previously, the server averaged all parameters from all clients, which is not correct once clients train different-depth subnetworks. For example, a client that only owns the model up to exit 2 should not influence the average of parameters in block 5.
+
+To solve this, the function \code{aggregate()} was replaced with a mask-aware FedAvg procedure. In this new procedure, each parameter is averaged only across the clients that actually trained and returned that parameter. If no client covered a particular parameter in a round, the server simply keeps the old global value. This is necessary to prevent deep parameters from being diluted by clients that never updated them.
+
+Two additional evaluation functions were also added. The function \code{evaluate\_per\_exit()} reports the global model accuracy at every exit, which helps analyze how useful each depth level has become. The function \code{evaluate\_on\_clients()} evaluates each client at its assigned exit and returns per-client metrics. These additions make the new training regime observable and interpretable.
+
+\subsection{Changes in \code{data/partition.py}}
+The data partitioning logic was modified so that clients genuinely differ in data complexity. Previously, the non-IID partitioning was based only on random class shards. In the final version, three client types were introduced: \code{easy}, \code{medium}, and \code{hard}. Their role is to create structured differences in local data diversity.
+
+The meaning of these tiers is straightforward. Easy clients are biased toward fewer active classes and therefore tend to be simpler. Medium clients see a moderate range of classes. Hard clients see broader class diversity and therefore tend to require greater model capacity. The function \code{partition\_data(...)} was updated so that, under the non-IID option, it creates these tiers and returns metadata such as the tier name, preferred classes, number of samples, and class distribution. As a result, the project now uses a purposeful client-complexity design instead of a purely random label-skew setup.
+
+\subsection{Changes in \code{main.py}}
+The orchestration logic was expanded in \code{main.py}. Several new command-line arguments were added, namely \code{--allocation\_policy}, \code{--uniform\_exit}, and \code{--probe\_exit}. These arguments allow the framework to compare different policies such as \code{complexity\_deeper}, \code{inverse}, \code{uniform}, and \code{full}.
+
+More importantly, the main program now performs static train-only complexity scoring and client-to-exit assignment before federated training begins. The code computes a complexity profile for each client, ranks the clients, maps them to exits according to the selected policy, stores the assignment inside each client object, and prints an assignment table before round 1 starts. In other words, the client-to-exit mapping is no longer implicit or manually assumed; it is now an explicit step in the pipeline.
+
+The training loop was also updated. Instead of collecting full local models into \code{local\_weights}, the program now collects subnet-specific \code{client\_updates}. Aggregation is performed through \code{server.aggregate(client\_updates)}. During each round, the script now reports the assigned exit, the complexity score, the mean client accuracy, the worst client accuracy, and global per-exit diagnostics. At the end of training, the script prints a final per-client analysis, each client's exit profile, and the global accuracy of all exits.
+
+\subsection{What the System Does in Practice}
+When the system is run with six clients, the practical behavior is as follows. First, the training data are partitioned so that some clients are easy, some are medium, and some are hard. Second, a train-only complexity score is computed from each client's local data. Third, simpler clients are assigned to shallower exits and more complex clients are assigned to deeper exits. Fourth, each client trains only its own prefix subnet. Fifth, the server aggregates only the parameters that each client truly owns and updates. Finally, the global model remains complete and keeps all exits for analysis and deployment.
+
+In one sentence, the codebase was transformed from \emph{a ViT with early exits used only for inference} into \emph{a genuinely depth-heterogeneous federated learning system in which each client owns only the subnet up to its assigned early exit, and that assignment is driven by data complexity}.
+
+\section{What Is Borrowed from HASA and What Is New Here}
+To avoid over-claiming, the relationship between this framework and HASA should be stated precisely. This work is \textbf{not} a literal reimplementation of HASA. Instead, it is a \textbf{HASA-inspired adaptation} for early exits in Vision Transformers.
+
+The following aspects are directly inspired by HASA:
+\begin{itemize}
+    \item allocating model capacity according to client heterogeneity or data complexity;
+    \item computing that signal from train-only statistics;
+    \item keeping a shared global model as the common reference;
+    \item comparing aligned and inverse allocation policies.
+\end{itemize}
+
+The following aspects are introduced here as extensions or adaptations:
+\begin{itemize}
+    \item replacing width-based subnet allocation with depth-based allocation;
+    \item using early exits as explicit subnet boundaries;
+    \item designing a client complexity score from entropy and shallow-exit confidence;
+    \item implementing prefix-only training inside a Vision Transformer backbone.
+\end{itemize}
+
+\section{Conclusion}
+This report has argued that the proposed framework for mapping client data complexity to early-exit depth in a federated Vision Transformer is conceptually and scientifically well grounded. Its foundations come from three main sources: model-heterogeneous federated learning, data-aware subnet allocation as formulated in HASA, and the early-exit literature for Transformers and Vision Transformers. At the same time, some elements of the implementation, such as the exact complexity score and the easy/medium/hard client construction, are intentional problem-specific design choices and should be presented as such.
+
+If the research goal is to show that clients with more complex data require deeper model prefixes and that this requirement can be operationalized through early exits, then the present framework provides a coherent, literature-supported, and extensible starting point for further experiments and eventual paper writing.
+
+\begin{thebibliography}{99}
+
+\bibitem{hasa}
+Anonymous Author(s),
+\newblock ``HASA: Heterogeneity-Aware Subnet Allocation for Budgeted Model-Heterogeneous Federated Learning,''
+\newblock IJCAI 2026 submission manuscript, user-provided PDF.
+
+\bibitem{heterofl}
+Enmao Diao, Jie Ding, and Vahid Tarokh,
+\newblock ``HeteroFL: Computation and Communication Efficient Federated Learning for Heterogeneous Clients,''
+\newblock in \emph{International Conference on Learning Representations (ICLR)}, 2021.
+\newblock Available: \url{https://openreview.net/forum?id=TNkPBBYFkXg}
+
+\bibitem{fedrolex}
+Samiul Alam, Luyang Liu, Ming Yan, and Mi Zhang,
+\newblock ``FedRolex: Model-Heterogeneous Federated Learning with Rolling Sub-Model Extraction,''
+\newblock in \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2022.
+\newblock Available: \url{https://proceedings.neurips.cc/paper_files/paper/2022/hash/bf5311df07f3efce97471921e6d2f159-Abstract-Conference.html}
+
+\bibitem{scalefl}
+Fatih Ilhan, Gong Su, and Ling Liu,
+\newblock ``ScaleFL: Resource-Adaptive Federated Learning With Heterogeneous Clients,''
+\newblock in \emph{Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)}, 2023, pp. 24532--24541.
+\newblock Available: \url{https://openaccess.thecvf.com/content/CVPR2023/html/Ilhan_ScaleFL_Resource-Adaptive_Federated_Learning_With_Heterogeneous_Clients_CVPR_2023_paper.html}
+
+\bibitem{vit}
+Alexey Dosovitskiy et al.,
+\newblock ``An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale,''
+\newblock in \emph{International Conference on Learning Representations (ICLR)}, 2021.
+\newblock Available: \url{https://openreview.net/forum?id=YicbFdNTTy}
+
+\bibitem{branchynet}
+Surat Teerapittayanon, Bradley McDanel, and H. T. Kung,
+\newblock ``BranchyNet: Fast Inference via Early Exiting from Deep Neural Networks,''
+\newblock in \emph{International Conference on Pattern Recognition (ICPR)}, 2016.
+
+\bibitem{deebert}
+Ji Xin, Raphael Tang, Jaejun Lee, Yaoliang Yu, and Jimmy Lin,
+\newblock ``DeeBERT: Dynamic Early Exiting for Accelerating BERT Inference,''
+\newblock in \emph{Proceedings of the 58th Annual Meeting of the Association for Computational Linguistics (ACL)}, 2020.
+\newblock Available: \url{https://virtual.acl2020.org/paper_main.204.html}
+
+\bibitem{berxit}
+Ji Xin, Raphael Tang, Yaoliang Yu, and Jimmy Lin,
+\newblock ``BERxiT: Early Exiting for BERT with Better Fine-Tuning and Extension to Regression,''
+\newblock in \emph{Proceedings of the 16th Conference of the European Chapter of the Association for Computational Linguistics (EACL)}, 2021, pp. 91--104.
+\newblock Available: \url{https://aclanthology.org/2021.eacl-main.8/}
+
+\bibitem{lgvit}
+Authors listed at publication page,
+\newblock ``LGViT: Dynamic Early Exiting for Accelerating Vision Transformer,''
+\newblock in \emph{Proceedings of the 31st ACM International Conference on Multimedia (MM)}, 2023.
+\newblock Available: \url{https://pure.bit.edu.cn/en/publications/lgvit-dynamic-early-exiting-for-accelerating-vision-transformer/}
+
+\end{thebibliography}
+
+\end{document}
