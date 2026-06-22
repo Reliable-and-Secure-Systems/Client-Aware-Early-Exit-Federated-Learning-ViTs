@@ -56,16 +56,19 @@ class ViTWithExits(nn.Module):
     def forward(self, x):
         return self.forward_until_exit(x, max_exit=self.depth - 1)
 
-    def forward_until_exit(self, x, max_exit):
-        max_exit = max(0, min(max_exit, self.depth - 1))
-
+    def _forward_features_start(self, x):
         x = self.backbone.patch_embed(x)
         x = self.backbone._pos_embed(x)
         x = self.backbone.patch_drop(x)
         x = self.backbone.norm_pre(x)
+        return x
+
+    def forward_until_exit(self, x, max_exit):
+        max_exit = max(0, min(max_exit, self.depth - 1))
+
+        x = self._forward_features_start(x)
 
         all_exits = []
-
         for i, block in enumerate(self.blocks):
             x = block(x)
             all_exits.append(self.exit_heads[i](x))
@@ -76,10 +79,13 @@ class ViTWithExits(nn.Module):
         return all_exits
 
     def forward_adaptive(self, x, threshold=EXIT_THRESHOLD):
-        x = self.backbone.patch_embed(x)
-        x = self.backbone._pos_embed(x)
-        x = self.backbone.patch_drop(x)
-        x = self.backbone.norm_pre(x)
+        """
+        Fixed-threshold adaptive inference.
+
+        This is the baseline:
+        every sample uses the same confidence threshold.
+        """
+        x = self._forward_features_start(x)
 
         batch_size = x.shape[0]
         final_logits = torch.zeros(batch_size, self.num_classes, device=x.device)
@@ -102,6 +108,210 @@ class ViTWithExits(nn.Module):
             max_conf, _ = probs.max(dim=-1)
 
             mask = (max_conf > threshold) & (~finished)
+
+            if mask.any():
+                final_logits[mask] = logits[mask]
+                exit_indices[mask] = i
+                finished[mask] = True
+
+            if finished.all():
+                break
+
+        if not finished.all():
+            final_logits[~finished] = last_logits[~finished]
+
+        return final_logits, exit_indices
+
+    def forward_adaptive_resource_aware(
+        self,
+        x,
+        base_threshold=0.6,
+        min_threshold=0.45,
+        max_threshold=0.95,
+        difficulty_weight=0.25,
+        resource_weight=0.10,
+    ):
+        """
+        Resource-aware difficulty-adaptive early exit.
+
+        Novelty idea:
+        - Estimate each input's difficulty using entropy and confidence.
+        - Harder inputs receive a higher threshold and go deeper.
+        - Easier inputs receive a lower threshold and exit earlier.
+        - A resource-aware term encourages earlier exiting when possible.
+
+        Dynamic threshold per sample and exit:
+
+            difficulty = normalized_entropy * (1 - confidence)
+
+            adaptive_threshold =
+                base_threshold
+                + difficulty_weight * difficulty
+                - resource_weight * depth_ratio
+
+        where depth_ratio = current_exit / total_exits.
+        """
+        x = self._forward_features_start(x)
+
+        batch_size = x.shape[0]
+        final_logits = torch.zeros(batch_size, self.num_classes, device=x.device)
+        exit_indices = torch.full(
+            (batch_size,),
+            self.depth - 1,
+            dtype=torch.long,
+            device=x.device,
+        )
+        finished = torch.zeros(batch_size, dtype=torch.bool, device=x.device)
+
+        last_logits = None
+
+        log_num_classes = torch.log(
+            torch.tensor(float(self.num_classes), device=x.device)
+        )
+
+        for i, block in enumerate(self.blocks):
+            x = block(x)
+            logits = self.exit_heads[i](x)
+            last_logits = logits
+
+            probs = F.softmax(logits, dim=-1)
+            max_conf, _ = probs.max(dim=-1)
+
+            entropy = -(probs * torch.log(probs + 1e-8)).sum(dim=-1)
+            normalized_entropy = entropy / log_num_classes
+
+            difficulty = normalized_entropy * (1.0 - max_conf)
+
+            depth_ratio = float(i + 1) / float(self.depth)
+
+            adaptive_threshold = (
+                base_threshold
+                + difficulty_weight * difficulty
+                - resource_weight * depth_ratio
+            )
+
+            adaptive_threshold = torch.clamp(
+                adaptive_threshold,
+                min=min_threshold,
+                max=max_threshold,
+            )
+
+            mask = (max_conf > adaptive_threshold) & (~finished)
+
+            if mask.any():
+                final_logits[mask] = logits[mask]
+                exit_indices[mask] = i
+                finished[mask] = True
+
+            if finished.all():
+                break
+
+        if not finished.all():
+            final_logits[~finished] = last_logits[~finished]
+
+        return final_logits, exit_indices
+
+    def forward_adaptive_client_specific(
+        self,
+        x,
+        client_threshold,
+    ):
+        """
+        Client-specific adaptive inference.
+
+        Each client has its own threshold. This method is useful when the server
+        or evaluation loop provides a threshold based on client-level difficulty.
+        """
+        return self.forward_adaptive(x, threshold=client_threshold)
+
+    def forward_adaptive_robustness_aware(
+        self,
+        x,
+        base_threshold=0.6,
+        min_threshold=0.45,
+        max_threshold=0.95,
+        difficulty_weight=0.25,
+        robustness_weight=0.20,
+        resource_weight=0.10,
+    ):
+        """
+        Robustness-aware adaptive early exit.
+
+        This method extends the previous resource-aware adaptive thresholding by
+        adding a robustness-risk term. The risk is estimated from uncertainty
+        signals that are also strongly affected by adversarial perturbations:
+
+        - high predictive entropy
+        - low maximum confidence
+        - low margin between the top-1 and top-2 class probabilities
+
+        Intuition:
+        - Easy and stable samples exit early.
+        - Uncertain or potentially adversarially fragile samples require a
+          higher threshold and are pushed toward deeper exits.
+
+        threshold =
+            base_threshold
+            + difficulty_weight * difficulty
+            + robustness_weight * robustness_risk
+            - resource_weight * depth_ratio
+        """
+        x = self._forward_features_start(x)
+
+        batch_size = x.shape[0]
+        final_logits = torch.zeros(batch_size, self.num_classes, device=x.device)
+        exit_indices = torch.full(
+            (batch_size,),
+            self.depth - 1,
+            dtype=torch.long,
+            device=x.device,
+        )
+        finished = torch.zeros(batch_size, dtype=torch.bool, device=x.device)
+
+        last_logits = None
+
+        log_num_classes = torch.log(
+            torch.tensor(float(self.num_classes), device=x.device)
+        )
+
+        for i, block in enumerate(self.blocks):
+            x = block(x)
+            logits = self.exit_heads[i](x)
+            last_logits = logits
+
+            probs = F.softmax(logits, dim=-1)
+            max_conf, _ = probs.max(dim=-1)
+
+            top2_probs, _ = torch.topk(probs, k=2, dim=-1)
+            margin = top2_probs[:, 0] - top2_probs[:, 1]
+
+            entropy = -(probs * torch.log(probs + 1e-8)).sum(dim=-1)
+            normalized_entropy = entropy / log_num_classes
+
+            difficulty = normalized_entropy * (1.0 - max_conf)
+
+            robustness_risk = (
+                0.4 * normalized_entropy
+                + 0.4 * (1.0 - max_conf)
+                + 0.2 * (1.0 - margin)
+            )
+
+            depth_ratio = float(i + 1) / float(self.depth)
+
+            adaptive_threshold = (
+                base_threshold
+                + difficulty_weight * difficulty
+                + robustness_weight * robustness_risk
+                - resource_weight * depth_ratio
+            )
+
+            adaptive_threshold = torch.clamp(
+                adaptive_threshold,
+                min=min_threshold,
+                max=max_threshold,
+            )
+
+            mask = (max_conf > adaptive_threshold) & (~finished)
 
             if mask.any():
                 final_logits[mask] = logits[mask]
@@ -230,3 +440,7 @@ def get_vit_cifar(
         drop_path_rate=drop_path_rate,
         depth=depth,
     )
+
+
+
+    
