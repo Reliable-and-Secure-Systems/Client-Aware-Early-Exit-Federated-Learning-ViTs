@@ -479,3 +479,4 @@ if __name__ == '__main__':
                 random_ratio=0.4, return_metadata=True,
             )
             print(f"  random_difficulty client0: n={len(prd[0])} tier={md[0].get('tier')}")
+
