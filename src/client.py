@@ -331,6 +331,14 @@ class Client:
             return base_lr * 0.5 * (1 + math.cos(math.pi * progress))
         return base_lr
 
+
+    def get_dataloader(self, batch_size=128, shuffle=False):
+        """Return a dataloader over this client's local dataset.
+
+        This is used by the client-specific adaptive threshold evaluator.
+        """
+        return DataLoader(self.dataset, batch_size=batch_size, shuffle=shuffle)
+
     def evaluate(self, global_weights, batch_size=64, exit_override=None):
         model = self._make_model(0.0, 0.0)
         model.load_state_dict(global_weights)
