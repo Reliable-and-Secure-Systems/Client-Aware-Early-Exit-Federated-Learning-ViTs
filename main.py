@@ -167,6 +167,74 @@ def get_args():
     parser.add_argument("--save_results", type=str, default="", help="Path to save JSON results. Empty = no save.")
 
     parser.add_argument(
+        "--adaptive_eval",
+        action="store_true",
+        default=True,
+        help="Evaluate fixed, resource-aware global adaptive, and client-specific adaptive early exits at the end.",
+    )
+    parser.add_argument(
+        "--no_adaptive_eval",
+        action="store_false",
+        dest="adaptive_eval",
+        help="Disable final adaptive early-exit evaluations.",
+    )
+    parser.add_argument(
+        "--fixed_threshold",
+        type=float,
+        default=0.6,
+        help="Fixed early-exit confidence threshold used as baseline.",
+    )
+    parser.add_argument(
+        "--adaptive_base_threshold",
+        type=float,
+        default=0.6,
+        help="Base threshold for global/client-specific adaptive early exit.",
+    )
+    parser.add_argument(
+        "--adaptive_min_threshold",
+        type=float,
+        default=0.45,
+        help="Minimum allowed adaptive threshold.",
+    )
+    parser.add_argument(
+        "--adaptive_max_threshold",
+        type=float,
+        default=0.95,
+        help="Maximum allowed adaptive threshold.",
+    )
+    parser.add_argument(
+        "--adaptive_difficulty_weight",
+        type=float,
+        default=0.25,
+        help="Weight for entropy/confidence-based input or client difficulty.",
+    )
+    parser.add_argument(
+        "--adaptive_resource_weight",
+        type=float,
+        default=0.10,
+        help="Weight that encourages earlier exits in resource-aware global adaptive inference.",
+    )
+
+    parser.add_argument(
+        "--robustness_eval",
+        action="store_true",
+        default=False,
+        help="Run robustness-aware thresholding and FGSM robustness evaluations at the end.",
+    )
+    parser.add_argument(
+        "--robustness_weight",
+        type=float,
+        default=0.20,
+        help="Weight for robustness-risk term in robustness-aware adaptive thresholding.",
+    )
+    parser.add_argument(
+        "--fgsm_epsilons",
+        type=str,
+        default="0.01,0.03,0.05",
+        help="Comma-separated epsilon values for FGSM robustness evaluation, e.g. 0.01,0.03,0.05.",
+    )
+
+    parser.add_argument(
         "--early_stop_acc",
         type=float,
         default=0.0,
@@ -244,6 +312,33 @@ def get_args():
     args.early_stop_min_rounds = max(1, int(args.early_stop_min_rounds))
     args.convergence_patience = max(0, int(args.convergence_patience))
     args.convergence_min_delta = float(max(0.0, args.convergence_min_delta))
+    args.fixed_threshold = float(min(0.999, max(0.0, args.fixed_threshold)))
+    args.adaptive_base_threshold = float(min(0.999, max(0.0, args.adaptive_base_threshold)))
+    args.adaptive_min_threshold = float(min(0.999, max(0.0, args.adaptive_min_threshold)))
+    args.adaptive_max_threshold = float(min(0.999, max(0.0, args.adaptive_max_threshold)))
+    if args.adaptive_min_threshold > args.adaptive_max_threshold:
+        args.adaptive_min_threshold, args.adaptive_max_threshold = (
+            args.adaptive_max_threshold,
+            args.adaptive_min_threshold,
+        )
+    args.adaptive_difficulty_weight = float(max(0.0, args.adaptive_difficulty_weight))
+    args.adaptive_resource_weight = float(max(0.0, args.adaptive_resource_weight))
+    args.robustness_weight = float(max(0.0, args.robustness_weight))
+
+    parsed_epsilons = []
+    for raw_eps in str(args.fgsm_epsilons).split(","):
+        raw_eps = raw_eps.strip()
+        if not raw_eps:
+            continue
+        try:
+            eps = float(raw_eps)
+        except ValueError:
+            raise SystemExit(f"Invalid FGSM epsilon value: {raw_eps!r}")
+        if eps < 0:
+            raise SystemExit(f"FGSM epsilon must be non-negative, got: {eps}")
+        parsed_epsilons.append(eps)
+    args.fgsm_epsilons = parsed_epsilons or [0.01, 0.03, 0.05]
+
     return args
 
 
@@ -578,7 +673,7 @@ def should_stop_early(results_log, current_acc, round_number, args):
             patience=args.convergence_patience,
             min_delta=args.convergence_min_delta,
         )
-        if conv_round is not None and int(conv_round) < int(round_number):
+        if conv_round is not None and int(conv_round) <= int(round_number):
             return True, (
                 f"convergence detected at round {conv_round} "
                 f"(patience={args.convergence_patience}, "
@@ -1035,8 +1130,105 @@ def main():
 
     print("\n  EARLY EXIT INFERENCE COMPARISON")
     print("-" * 50)
-    for thresh in [0.5, 0.6, 0.7, 0.8, 0.9]:
-        server.evaluate_adaptive(test_loader, threshold=thresh)
+
+    adaptive_results = {}
+
+    if args.adaptive_eval:
+        fixed_loss, fixed_acc, fixed_per_class, fixed_exit_counts = server.evaluate_adaptive(
+            test_loader,
+            threshold=args.fixed_threshold,
+        )
+        fixed_total = sum(fixed_exit_counts)
+        adaptive_results["fixed_threshold"] = {
+            "threshold": args.fixed_threshold,
+            "loss": fixed_loss,
+            "accuracy": fixed_acc,
+            "exit_counts": fixed_exit_counts,
+            "exit_percentages": [
+                100.0 * count / fixed_total if fixed_total > 0 else 0.0
+                for count in fixed_exit_counts
+            ],
+        }
+
+        adaptive_results["global_resource_aware"] = server.evaluate_resource_aware_adaptive(
+            test_loader,
+            base_threshold=args.adaptive_base_threshold,
+            min_threshold=args.adaptive_min_threshold,
+            max_threshold=args.adaptive_max_threshold,
+            difficulty_weight=args.adaptive_difficulty_weight,
+            resource_weight=args.adaptive_resource_weight,
+        )
+
+        adaptive_results["client_specific"] = server.evaluate_client_specific_adaptive(
+            clients,
+            base_threshold=args.adaptive_base_threshold,
+            min_threshold=args.adaptive_min_threshold,
+            max_threshold=args.adaptive_max_threshold,
+            difficulty_weight=args.adaptive_difficulty_weight,
+        )
+
+        if args.robustness_eval:
+            print("\n  ROBUSTNESS-AWARE THRESHOLD EVALUATION")
+            print("-" * 50)
+
+            adaptive_results["robustness_aware"] = server.evaluate_robustness_aware_adaptive(
+                test_loader,
+                base_threshold=args.adaptive_base_threshold,
+                min_threshold=args.adaptive_min_threshold,
+                max_threshold=args.adaptive_max_threshold,
+                difficulty_weight=args.adaptive_difficulty_weight,
+                robustness_weight=args.robustness_weight,
+                resource_weight=args.adaptive_resource_weight,
+            )
+
+            adaptive_results["fgsm"] = {}
+            for epsilon in args.fgsm_epsilons:
+                eps_key = str(epsilon)
+                print(f"\n  FGSM ROBUSTNESS EVALUATION | epsilon={epsilon}")
+                print("-" * 50)
+
+                adaptive_results["fgsm"][eps_key] = {
+                    "fixed_threshold": server.evaluate_adaptive_on_fgsm(
+                        test_loader,
+                        epsilon=epsilon,
+                        method="fixed",
+                        threshold=args.fixed_threshold,
+                    ),
+                    "global_resource_aware": server.evaluate_adaptive_on_fgsm(
+                        test_loader,
+                        epsilon=epsilon,
+                        method="global",
+                        base_threshold=args.adaptive_base_threshold,
+                        min_threshold=args.adaptive_min_threshold,
+                        max_threshold=args.adaptive_max_threshold,
+                        difficulty_weight=args.adaptive_difficulty_weight,
+                        resource_weight=args.adaptive_resource_weight,
+                    ),
+                    "robustness_aware": server.evaluate_adaptive_on_fgsm(
+                        test_loader,
+                        epsilon=epsilon,
+                        method="robustness",
+                        base_threshold=args.adaptive_base_threshold,
+                        min_threshold=args.adaptive_min_threshold,
+                        max_threshold=args.adaptive_max_threshold,
+                        difficulty_weight=args.adaptive_difficulty_weight,
+                        robustness_weight=args.robustness_weight,
+                        resource_weight=args.adaptive_resource_weight,
+                    ),
+                    "client_specific": server.evaluate_client_specific_on_fgsm(
+                        clients,
+                        epsilon=epsilon,
+                        base_threshold=args.adaptive_base_threshold,
+                        min_threshold=args.adaptive_min_threshold,
+                        max_threshold=args.adaptive_max_threshold,
+                        difficulty_weight=args.adaptive_difficulty_weight,
+                        robustness_weight=args.robustness_weight,
+                    ),
+                }
+        else:
+            print("  Robustness-aware / FGSM evaluations disabled. Use --robustness_eval to enable.")
+    else:
+        print("  Adaptive evaluations disabled via --no_adaptive_eval.")
 
     print("\n  FINAL PER-CLIENT ANALYSIS")
     print("-" * 50)
@@ -1101,6 +1293,7 @@ def main():
         "avg_round_time_sec": average_round_time(results_log["rounds"]),
         "per_exit": {str(k): v for k, v in final_per_exit.items()},
         "client_metrics": {str(k): v for k, v in final_client_metrics.items()},
+        "adaptive_evaluation": adaptive_results,
     }
 
     if args.save_results:
