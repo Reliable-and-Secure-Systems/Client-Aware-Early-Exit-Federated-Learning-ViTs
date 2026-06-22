@@ -1,6 +1,8 @@
 import torch
+import torch.nn.functional as F
 import copy
 from models.vit import get_vit_cifar, EXIT_THRESHOLD
+
 
 class Server:
     def __init__(
@@ -77,8 +79,9 @@ class Server:
 
             final_weights = copy.deepcopy(current_weights)
             for key in current_weights:
-                final_weights[key] = (current_weights[key].float() + self.momentum_buffer[key]).to(
-                    dtype=current_weights[key].dtype)
+                final_weights[key] = (
+                    current_weights[key].float() + self.momentum_buffer[key]
+                ).to(dtype=current_weights[key].dtype)
             avg_weights = final_weights
 
         self.global_model.load_state_dict(avg_weights)
@@ -87,40 +90,41 @@ class Server:
     def evaluate(self, testloader, class_names=None):
         self.global_model.eval()
         criterion = torch.nn.CrossEntropyLoss()
-        
+
         total_loss = 0.0
         correct = 0
         total = 0
-        
+
         class_correct = [0] * self.num_classes
         class_total = [0] * self.num_classes
-        
+
         with torch.no_grad():
             for images, labels in testloader:
                 images, labels = images.to(self.device), labels.to(self.device)
-                
+
                 d = self.global_model.depth
                 outputs = self.global_model.forward_until_exit(images, max_exit=d - 1)
                 final_logits = outputs[-1]
-                
+
                 loss = criterion(final_logits, labels)
-                
+
                 total_loss += loss.item()
                 _, predicted = final_logits.max(1)
                 total += labels.size(0)
                 correct += predicted.eq(labels).sum().item()
-                
+
                 for i in range(labels.size(0)):
                     label = labels[i].item()
                     class_total[label] += 1
                     if predicted[i] == label:
                         class_correct[label] += 1
-                
+
         avg_loss = total_loss / len(testloader) if len(testloader) > 0 else 0
         accuracy = 100.0 * correct / total if total > 0 else 0
-        
+
         if class_names is None:
             class_names = [str(i) for i in range(self.num_classes)]
+
         per_class_acc = {}
         for i in range(self.num_classes):
             name = class_names[i] if i < len(class_names) else str(i)
@@ -128,7 +132,7 @@ class Server:
                 per_class_acc[name] = 100.0 * class_correct[i] / class_total[i]
             else:
                 per_class_acc[name] = 0.0
-        
+
         return avg_loss, accuracy, per_class_acc
 
     def evaluate_per_exit(self, testloader):
@@ -143,6 +147,7 @@ class Server:
                 images, labels = images.to(self.device), labels.to(self.device)
                 outputs = self.global_model(images)
                 total += labels.size(0)
+
                 for exit_idx, logits in enumerate(outputs):
                     loss = criterion(logits, labels)
                     totals[exit_idx]['loss'] += loss.item() * labels.size(0)
@@ -155,12 +160,52 @@ class Server:
         return {
             exit_idx + 1: {
                 'loss': metrics['loss'] / total,
-                'accuracy': 100.0 * metrics['correct'] / total
+                'accuracy': 100.0 * metrics['correct'] / total,
             }
             for exit_idx, metrics in enumerate(totals)
         }
 
+    def _summarize_exit_result(self, total_loss, correct, total, exit_counts, num_batches):
+        d = self.global_model.depth
+        avg_loss = total_loss / num_batches if num_batches > 0 else 0.0
+        accuracy = 100.0 * correct / total if total > 0 else 0.0
+
+        avg_exit = sum(i * c for i, c in enumerate(exit_counts)) / total if total > 0 else (d - 1)
+        avg_depth = avg_exit + 1
+        compute_saved = (1 - avg_depth / d) * 100
+
+        exit_percentages = [
+            100.0 * c / total if total > 0 else 0.0
+            for c in exit_counts
+        ]
+
+        return {
+            "loss": avg_loss,
+            "accuracy": accuracy,
+            "avg_depth": avg_depth,
+            "compute_saved": compute_saved,
+            "exit_counts": exit_counts,
+            "exit_percentages": exit_percentages,
+        }
+
+    def _print_exit_result(self, title, result):
+        d = self.global_model.depth
+        print(f"\n  [{title}]")
+        print(
+            f"    Accuracy: {result['accuracy']:.2f}%  |  "
+            f"Avg Exit Layer: {result['avg_depth']:.2f}/{d}  |  "
+            f"Compute Saved: {result['compute_saved']:.1f}%"
+        )
+        print("    Exit Distribution:")
+        for i, count in enumerate(result["exit_counts"]):
+            pct = result["exit_percentages"][i]
+            bar = '█' * int(pct / 3) + '░' * (33 - int(pct / 3))
+            print(f"      Exit {i+1}: {bar} {count:5d} ({pct:.1f}%)")
+
     def evaluate_adaptive(self, testloader, threshold=EXIT_THRESHOLD):
+        """
+        Baseline fixed-threshold adaptive inference.
+        """
         self.global_model.eval()
         criterion = torch.nn.CrossEntropyLoss()
 
@@ -170,6 +215,7 @@ class Server:
 
         class_correct = [0] * self.num_classes
         class_total = [0] * self.num_classes
+
         d = self.global_model.depth
         exit_counts = [0] * d
 
@@ -177,10 +223,14 @@ class Server:
             for images, labels in testloader:
                 images, labels = images.to(self.device), labels.to(self.device)
 
-                final_logits, exit_indices = self.global_model.forward_adaptive(images, threshold=threshold)
+                final_logits, exit_indices = self.global_model.forward_adaptive(
+                    images,
+                    threshold=threshold,
+                )
 
                 loss = criterion(final_logits, labels)
                 total_loss += loss.item()
+
                 _, predicted = final_logits.max(1)
                 total += labels.size(0)
                 correct += predicted.eq(labels).sum().item()
@@ -194,8 +244,13 @@ class Server:
                     if predicted[i] == label:
                         class_correct[label] += 1
 
-        avg_loss = total_loss / len(testloader) if len(testloader) > 0 else 0
-        accuracy = 100.0 * correct / total if total > 0 else 0
+        result = self._summarize_exit_result(
+            total_loss=total_loss,
+            correct=correct,
+            total=total,
+            exit_counts=exit_counts,
+            num_batches=len(testloader),
+        )
 
         per_class_acc = {}
         for i in range(self.num_classes):
@@ -204,32 +259,584 @@ class Server:
             else:
                 per_class_acc[str(i)] = 0.0
 
-        avg_exit = sum(i * c for i, c in enumerate(exit_counts)) / total if total > 0 else (d - 1)
-        layers_saved = (1 - (avg_exit + 1) / d) * 100
+        self._print_exit_result(
+            title=f"Fixed Threshold Early Exit | threshold={threshold}",
+            result=result,
+        )
 
-        print(f"\n  [Early Exit Inference] threshold={threshold}")
-        print(f"    Accuracy: {accuracy:.2f}%  |  Avg Exit Layer: {avg_exit + 1:.2f}/{d}  |  Compute Saved: {layers_saved:.1f}%")
-        print("    Exit Distribution:")
-        for i, count in enumerate(exit_counts):
-            pct = 100.0 * count / total if total > 0 else 0
-            bar = '█' * int(pct / 3) + '░' * (33 - int(pct / 3))
-            print(f"      Exit {i+1}: {bar} {count:5d} ({pct:.1f}%)")
+        return (
+            result["loss"],
+            result["accuracy"],
+            per_class_acc,
+            result["exit_counts"],
+        )
 
-        return avg_loss, accuracy, per_class_acc, exit_counts
+    def evaluate_resource_aware_adaptive(
+        self,
+        testloader,
+        base_threshold=0.6,
+        min_threshold=0.45,
+        max_threshold=0.95,
+        difficulty_weight=0.25,
+        resource_weight=0.10,
+    ):
+        """
+        Global resource-aware difficulty-adaptive threshold.
+
+        This is the proposed globally adaptive strategy:
+        threshold changes per input according to entropy/confidence difficulty
+        and resource pressure.
+        """
+        self.global_model.eval()
+        criterion = torch.nn.CrossEntropyLoss()
+
+        total_loss = 0.0
+        correct = 0
+        total = 0
+
+        d = self.global_model.depth
+        exit_counts = [0] * d
+
+        with torch.no_grad():
+            for images, labels in testloader:
+                images, labels = images.to(self.device), labels.to(self.device)
+
+                final_logits, exit_indices = self.global_model.forward_adaptive_resource_aware(
+                    images,
+                    base_threshold=base_threshold,
+                    min_threshold=min_threshold,
+                    max_threshold=max_threshold,
+                    difficulty_weight=difficulty_weight,
+                    resource_weight=resource_weight,
+                )
+
+                loss = criterion(final_logits, labels)
+                total_loss += loss.item()
+
+                _, predicted = final_logits.max(1)
+                total += labels.size(0)
+                correct += predicted.eq(labels).sum().item()
+
+                for e in exit_indices:
+                    exit_counts[e.item()] += 1
+
+        result = self._summarize_exit_result(
+            total_loss=total_loss,
+            correct=correct,
+            total=total,
+            exit_counts=exit_counts,
+            num_batches=len(testloader),
+        )
+
+        self._print_exit_result(
+            title=(
+                "Resource-Aware Global Adaptive Early Exit "
+                f"| base={base_threshold}, diff_w={difficulty_weight}, res_w={resource_weight}"
+            ),
+            result=result,
+        )
+
+        return result
+
+    def evaluate_client_specific_adaptive(
+        self,
+        clients,
+        base_threshold=0.6,
+        min_threshold=0.45,
+        max_threshold=0.95,
+        difficulty_weight=0.25,
+    ):
+        """
+        Client-specific adaptive threshold evaluation.
+
+        Each client receives a threshold based on its complexity_score:
+
+            threshold_client = base_threshold + difficulty_weight * complexity_score
+
+        Higher-complexity clients get higher thresholds, forcing deeper exits
+        to protect accuracy. Easier clients get lower thresholds and save compute.
+        """
+        self.global_model.eval()
+        criterion = torch.nn.CrossEntropyLoss()
+
+        d = self.global_model.depth
+
+        all_client_results = {}
+        total_correct = 0
+        total_samples = 0
+        weighted_loss_sum = 0.0
+        global_exit_counts = [0] * d
+
+        with torch.no_grad():
+            for client in clients:
+                client_threshold = base_threshold + difficulty_weight * float(client.complexity_score)
+                client_threshold = max(min_threshold, min(max_threshold, client_threshold))
+
+                loader = client.get_dataloader(batch_size=128, shuffle=False)
+
+                client_loss = 0.0
+                client_correct = 0
+                client_total = 0
+                client_exit_counts = [0] * d
+
+                for images, labels in loader:
+                    images, labels = images.to(self.device), labels.to(self.device)
+
+                    final_logits, exit_indices = self.global_model.forward_adaptive_client_specific(
+                        images,
+                        client_threshold=client_threshold,
+                    )
+
+                    loss = criterion(final_logits, labels)
+                    client_loss += loss.item()
+
+                    _, predicted = final_logits.max(1)
+                    client_total += labels.size(0)
+                    client_correct += predicted.eq(labels).sum().item()
+
+                    for e in exit_indices:
+                        idx = e.item()
+                        client_exit_counts[idx] += 1
+                        global_exit_counts[idx] += 1
+
+                client_accuracy = 100.0 * client_correct / client_total if client_total > 0 else 0.0
+                avg_client_loss = client_loss / len(loader) if len(loader) > 0 else 0.0
+
+                client_avg_exit = (
+                    sum(i * c for i, c in enumerate(client_exit_counts)) / client_total
+                    if client_total > 0
+                    else (d - 1)
+                )
+                client_avg_depth = client_avg_exit + 1
+                client_compute_saved = (1 - client_avg_depth / d) * 100
+
+                exit_percentages = [
+                    100.0 * c / client_total if client_total > 0 else 0.0
+                    for c in client_exit_counts
+                ]
+
+                all_client_results[client.client_id] = {
+                    "threshold": client_threshold,
+                    "loss": avg_client_loss,
+                    "accuracy": client_accuracy,
+                    "avg_depth": client_avg_depth,
+                    "compute_saved": client_compute_saved,
+                    "exit_counts": client_exit_counts,
+                    "exit_percentages": exit_percentages,
+                    "complexity_score": float(client.complexity_score),
+                    "num_samples": int(client_total),
+                }
+
+                total_correct += client_correct
+                total_samples += client_total
+                weighted_loss_sum += avg_client_loss * client_total
+
+        global_accuracy = 100.0 * total_correct / total_samples if total_samples > 0 else 0.0
+        global_loss = weighted_loss_sum / total_samples if total_samples > 0 else 0.0
+
+        avg_exit = (
+            sum(i * c for i, c in enumerate(global_exit_counts)) / total_samples
+            if total_samples > 0
+            else (d - 1)
+        )
+        avg_depth = avg_exit + 1
+        compute_saved = (1 - avg_depth / d) * 100
+
+        global_exit_percentages = [
+            100.0 * c / total_samples if total_samples > 0 else 0.0
+            for c in global_exit_counts
+        ]
+
+        result = {
+            "loss": global_loss,
+            "accuracy": global_accuracy,
+            "avg_depth": avg_depth,
+            "compute_saved": compute_saved,
+            "exit_counts": global_exit_counts,
+            "exit_percentages": global_exit_percentages,
+            "client_results": all_client_results,
+        }
+
+        self._print_exit_result(
+            title=(
+                "Client-Specific Adaptive Early Exit "
+                f"| base={base_threshold}, diff_w={difficulty_weight}"
+            ),
+            result=result,
+        )
+
+        print("    Client-specific thresholds:")
+        for cid, metrics in sorted(all_client_results.items()):
+            print(
+                f"      Client {cid}: threshold={metrics['threshold']:.3f}, "
+                f"acc={metrics['accuracy']:.2f}%, "
+                f"avg_depth={metrics['avg_depth']:.2f}/6, "
+                f"saved={metrics['compute_saved']:.1f}%"
+            )
+
+        return result
+
+    def evaluate_robustness_aware_adaptive(
+        self,
+        testloader,
+        base_threshold=0.6,
+        min_threshold=0.45,
+        max_threshold=0.95,
+        difficulty_weight=0.25,
+        robustness_weight=0.20,
+        resource_weight=0.10,
+    ):
+        """
+        Robustness-aware adaptive threshold evaluation.
+
+        This method evaluates the proposed robustness-aware thresholding rule on
+        clean data. It uses uncertainty-based robustness risk to push fragile
+        samples toward deeper exits.
+        """
+        self.global_model.eval()
+        criterion = torch.nn.CrossEntropyLoss()
+
+        total_loss = 0.0
+        correct = 0
+        total = 0
+
+        d = self.global_model.depth
+        exit_counts = [0] * d
+
+        with torch.no_grad():
+            for images, labels in testloader:
+                images, labels = images.to(self.device), labels.to(self.device)
+
+                final_logits, exit_indices = self.global_model.forward_adaptive_robustness_aware(
+                    images,
+                    base_threshold=base_threshold,
+                    min_threshold=min_threshold,
+                    max_threshold=max_threshold,
+                    difficulty_weight=difficulty_weight,
+                    robustness_weight=robustness_weight,
+                    resource_weight=resource_weight,
+                )
+
+                loss = criterion(final_logits, labels)
+                total_loss += loss.item()
+
+                _, predicted = final_logits.max(1)
+                total += labels.size(0)
+                correct += predicted.eq(labels).sum().item()
+
+                for e in exit_indices:
+                    exit_counts[e.item()] += 1
+
+        result = self._summarize_exit_result(
+            total_loss=total_loss,
+            correct=correct,
+            total=total,
+            exit_counts=exit_counts,
+            num_batches=len(testloader),
+        )
+
+        self._print_exit_result(
+            title=(
+                "Robustness-Aware Adaptive Early Exit "
+                f"| base={base_threshold}, diff_w={difficulty_weight}, "
+                f"rob_w={robustness_weight}, res_w={resource_weight}"
+            ),
+            result=result,
+        )
+
+        return result
+
+    def _generate_fgsm_images(self, images, labels, epsilon):
+        """
+        Generate FGSM adversarial images against the full-depth classifier.
+        The attack is used only during evaluation, not training.
+        """
+        self.global_model.eval()
+
+        images = images.detach().clone().to(self.device)
+        labels = labels.to(self.device)
+        images.requires_grad = True
+
+        outputs = self.global_model.forward_until_exit(
+            images,
+            max_exit=self.global_model.depth - 1,
+        )
+        logits = outputs[-1]
+
+        loss = F.cross_entropy(logits, labels)
+        self.global_model.zero_grad(set_to_none=True)
+        loss.backward()
+
+        adv_images = images + epsilon * images.grad.sign()
+        adv_images = torch.clamp(adv_images, 0.0, 1.0)
+
+        return adv_images.detach()
+
+    def evaluate_adaptive_on_fgsm(
+        self,
+        testloader,
+        epsilon=0.03,
+        method="fixed",
+        threshold=0.6,
+        base_threshold=0.6,
+        min_threshold=0.45,
+        max_threshold=0.95,
+        difficulty_weight=0.25,
+        robustness_weight=0.20,
+        resource_weight=0.10,
+    ):
+        """
+        Evaluate an early-exit method under FGSM attack.
+
+        Supported methods:
+        - fixed
+        - global
+        - robustness
+
+        The client-specific FGSM evaluation is intentionally not included here
+        because it requires evaluating each client's local dataloader separately.
+        """
+        self.global_model.eval()
+        criterion = torch.nn.CrossEntropyLoss()
+
+        total_loss = 0.0
+        correct = 0
+        total = 0
+
+        d = self.global_model.depth
+        exit_counts = [0] * d
+
+        for images, labels in testloader:
+            images, labels = images.to(self.device), labels.to(self.device)
+            adv_images = self._generate_fgsm_images(images, labels, epsilon)
+
+            with torch.no_grad():
+                if method == "fixed":
+                    final_logits, exit_indices = self.global_model.forward_adaptive(
+                        adv_images,
+                        threshold=threshold,
+                    )
+                    title = f"FGSM Fixed Threshold | eps={epsilon}, threshold={threshold}"
+
+                elif method == "global":
+                    final_logits, exit_indices = self.global_model.forward_adaptive_resource_aware(
+                        adv_images,
+                        base_threshold=base_threshold,
+                        min_threshold=min_threshold,
+                        max_threshold=max_threshold,
+                        difficulty_weight=difficulty_weight,
+                        resource_weight=resource_weight,
+                    )
+                    title = (
+                        f"FGSM Resource-Aware Global Adaptive | eps={epsilon}, "
+                        f"base={base_threshold}"
+                    )
+
+                elif method == "robustness":
+                    final_logits, exit_indices = self.global_model.forward_adaptive_robustness_aware(
+                        adv_images,
+                        base_threshold=base_threshold,
+                        min_threshold=min_threshold,
+                        max_threshold=max_threshold,
+                        difficulty_weight=difficulty_weight,
+                        robustness_weight=robustness_weight,
+                        resource_weight=resource_weight,
+                    )
+                    title = (
+                        f"FGSM Robustness-Aware Adaptive | eps={epsilon}, "
+                        f"base={base_threshold}, rob_w={robustness_weight}"
+                    )
+
+                else:
+                    raise ValueError(
+                        "method must be one of: 'fixed', 'global', 'robustness'"
+                    )
+
+                loss = criterion(final_logits, labels)
+                total_loss += loss.item()
+
+                _, predicted = final_logits.max(1)
+                total += labels.size(0)
+                correct += predicted.eq(labels).sum().item()
+
+                for e in exit_indices:
+                    exit_counts[e.item()] += 1
+
+        result = self._summarize_exit_result(
+            total_loss=total_loss,
+            correct=correct,
+            total=total,
+            exit_counts=exit_counts,
+            num_batches=len(testloader),
+        )
+
+        self._print_exit_result(title=title, result=result)
+
+        return result
+
+    def evaluate_client_specific_on_fgsm(
+        self,
+        clients,
+        epsilon=0.03,
+        base_threshold=0.6,
+        min_threshold=0.45,
+        max_threshold=0.95,
+        difficulty_weight=0.25,
+        robustness_weight=0.0,
+    ):
+        """
+        Evaluate client-specific thresholds under FGSM attack.
+
+        If robustness_weight > 0, the client threshold is increased according
+        to client complexity. This gives a simple robustness-aware client-level
+        threshold rule:
+
+            threshold_client =
+                base_threshold
+                + difficulty_weight * complexity
+                + robustness_weight * complexity
+        """
+        self.global_model.eval()
+        criterion = torch.nn.CrossEntropyLoss()
+
+        d = self.global_model.depth
+        all_client_results = {}
+
+        total_correct = 0
+        total_samples = 0
+        weighted_loss_sum = 0.0
+        global_exit_counts = [0] * d
+
+        for client in clients:
+            complexity = float(client.complexity_score)
+            client_threshold = (
+                base_threshold
+                + difficulty_weight * complexity
+                + robustness_weight * complexity
+            )
+            client_threshold = max(min_threshold, min(max_threshold, client_threshold))
+
+            loader = client.get_dataloader(batch_size=128, shuffle=False)
+
+            client_loss = 0.0
+            client_correct = 0
+            client_total = 0
+            client_exit_counts = [0] * d
+
+            for images, labels in loader:
+                images, labels = images.to(self.device), labels.to(self.device)
+                adv_images = self._generate_fgsm_images(images, labels, epsilon)
+
+                with torch.no_grad():
+                    final_logits, exit_indices = self.global_model.forward_adaptive_client_specific(
+                        adv_images,
+                        client_threshold=client_threshold,
+                    )
+
+                    loss = criterion(final_logits, labels)
+                    client_loss += loss.item()
+
+                    _, predicted = final_logits.max(1)
+                    client_total += labels.size(0)
+                    client_correct += predicted.eq(labels).sum().item()
+
+                    for e in exit_indices:
+                        idx = e.item()
+                        client_exit_counts[idx] += 1
+                        global_exit_counts[idx] += 1
+
+            client_accuracy = (
+                100.0 * client_correct / client_total if client_total > 0 else 0.0
+            )
+            avg_client_loss = client_loss / len(loader) if len(loader) > 0 else 0.0
+
+            client_avg_exit = (
+                sum(i * c for i, c in enumerate(client_exit_counts)) / client_total
+                if client_total > 0
+                else (d - 1)
+            )
+            client_avg_depth = client_avg_exit + 1
+            client_compute_saved = (1 - client_avg_depth / d) * 100
+
+            exit_percentages = [
+                100.0 * c / client_total if client_total > 0 else 0.0
+                for c in client_exit_counts
+            ]
+
+            all_client_results[client.client_id] = {
+                "threshold": client_threshold,
+                "loss": avg_client_loss,
+                "accuracy": client_accuracy,
+                "avg_depth": client_avg_depth,
+                "compute_saved": client_compute_saved,
+                "exit_counts": client_exit_counts,
+                "exit_percentages": exit_percentages,
+                "complexity_score": complexity,
+                "num_samples": int(client_total),
+            }
+
+            total_correct += client_correct
+            total_samples += client_total
+            weighted_loss_sum += avg_client_loss * client_total
+
+        global_accuracy = 100.0 * total_correct / total_samples if total_samples > 0 else 0.0
+        global_loss = weighted_loss_sum / total_samples if total_samples > 0 else 0.0
+
+        avg_exit = (
+            sum(i * c for i, c in enumerate(global_exit_counts)) / total_samples
+            if total_samples > 0
+            else (d - 1)
+        )
+        avg_depth = avg_exit + 1
+        compute_saved = (1 - avg_depth / d) * 100
+
+        global_exit_percentages = [
+            100.0 * c / total_samples if total_samples > 0 else 0.0
+            for c in global_exit_counts
+        ]
+
+        result = {
+            "loss": global_loss,
+            "accuracy": global_accuracy,
+            "avg_depth": avg_depth,
+            "compute_saved": compute_saved,
+            "exit_counts": global_exit_counts,
+            "exit_percentages": global_exit_percentages,
+            "client_results": all_client_results,
+        }
+
+        self._print_exit_result(
+            title=(
+                f"FGSM Client-Specific Adaptive | eps={epsilon}, "
+                f"base={base_threshold}, rob_w={robustness_weight}"
+            ),
+            result=result,
+        )
+
+        print("    Client-specific FGSM thresholds:")
+        for cid, metrics in sorted(all_client_results.items()):
+            print(
+                f"      Client {cid}: threshold={metrics['threshold']:.3f}, "
+                f"acc={metrics['accuracy']:.2f}%, "
+                f"avg_depth={metrics['avg_depth']:.2f}/6, "
+                f"saved={metrics['compute_saved']:.1f}%"
+            )
+
+        return result
 
     def evaluate_on_clients(self, clients):
         global_weights = self.get_weights()
         client_metrics = {}
-        
+
         for client in clients:
             loss, acc = client.evaluate(global_weights)
             client_metrics[client.client_id] = {
                 'loss': loss,
                 'accuracy': acc,
                 'num_samples': client.num_samples,
-                'assigned_exit': client.assigned_exit
+                'assigned_exit': client.assigned_exit,
             }
-        
+
         return client_metrics
 
     def save_round_stats(self, round_idx, global_acc, global_loss, client_metrics, per_class_acc):
@@ -238,5 +845,9 @@ class Server:
             'global_accuracy': global_acc,
             'global_loss': global_loss,
             'client_metrics': client_metrics,
-            'per_class_accuracy': per_class_acc
+            'per_class_accuracy': per_class_acc,
         })
+
+
+
+        
