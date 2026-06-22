@@ -1,0 +1,1200 @@
+{
+  "args": {
+    "dataset": "cifar100",
+    "data_root": "./data",
+    "rounds": 200,
+    "num_users": 6,
+    "frac": 1.0,
+    "epochs": 5,
+    "local_bs": 64,
+    "lr": 0.0005,
+    "lr_schedule": "cosine",
+    "lr_decay": 1.0,
+    "momentum": 0.9,
+    "weight_decay": 0.05,
+    "iid": false,
+    "partition_strategy": "dirichlet",
+    "random_ratio": 0.4,
+    "dirichlet_alpha": 0.5,
+    "seed": 123,
+    "device": "cuda",
+    "mixup_alpha": 0.2,
+    "cutmix_alpha": 0.0,
+    "cutmix_prob": 0.5,
+    "drop_path": 0.1,
+    "attn_drop": 0.0,
+    "warmup_epochs": 1,
+    "exit_assignment": "full",
+    "allocation_policy": "complexity_deeper",
+    "uniform_exit": 3,
+    "probe_exit": 2,
+    "embed_dim": 256,
+    "depth": 6,
+    "num_heads": 4,
+    "mlp_drop": 0.0,
+    "use_randaugment": true,
+    "distill_weight": 0.1,
+    "distill_temp": 3.0,
+    "fedprox_mu": 0.0,
+    "server_momentum": 0.0,
+    "reassign_interval": 0,
+    "save_results": "sweep_results/cifar100_6clients_alpha05_seed123_adaptive.json",
+    "adaptive_eval": true,
+    "fixed_threshold": 0.6,
+    "adaptive_base_threshold": 0.6,
+    "adaptive_min_threshold": 0.45,
+    "adaptive_max_threshold": 0.95,
+    "adaptive_difficulty_weight": 0.25,
+    "adaptive_resource_weight": 0.1,
+    "early_stop_acc": 0.0,
+    "early_stop_min_rounds": 5,
+    "convergence_patience": 10,
+    "convergence_min_delta": 0.05,
+    "min_exit": 1,
+    "full_depth_every": 1,
+    "always_full_clients": "",
+    "warmup_full_rounds": 0
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "global_acc": 39.23,
+      "global_loss": 2.430301313158832,
+      "mean_client_acc": 37.959428845482215,
+      "worst_client_acc": 35.664028144239225,
+      "best_acc_so_far": 39.23,
+      "lr": 0.0005,
+      "round_time_sec": 1278.581505537033,
+      "participating_clients": 6,
+      "model_size_mb": 124.16098022460938,
+      "transmitted_mb": 1489.9317626953125,
+      "per_exit": {
+        "1": {
+          "loss": 4.319909070587158,
+          "accuracy": 6.1
+        },
+        "2": {
+          "loss": 3.8298793003082277,
+          "accuracy": 14.04
+        },
+        "3": {
+          "loss": 3.326688201141357,
+          "accuracy": 23.42
+        },
+        "4": {
+          "loss": 3.016832707977295,
+          "accuracy": 28.73
+        },
+        "5": {
+          "loss": 2.6871478889465332,
+          "accuracy": 34.2
+        },
+        "6": {
+          "loss": 2.433271606826782,
+          "accuracy": 39.23
+        }
+      },
+      "client_metrics": {
+        "1": {
+          "loss": 2.4995393340280185,
+          "accuracy": 38.623384430417794,
+          "assigned_exit": 6,
+          "complexity_score": 0.12193321369503009
+        },
+        "3": {
+          "loss": 2.473071415364997,
+          "accuracy": 39.69733523412655,
+          "assigned_exit": 6,
+          "complexity_score": 0.65
+        },
+        "4": {
+          "loss": 2.533033848530913,
+          "accuracy": 37.700504767246215,
+          "assigned_exit": 6,
+          "complexity_score": 0.4376292087651852
+        },
+        "0": {
+          "loss": 2.4913976031909506,
+          "accuracy": 38.76627051499717,
+          "assigned_exit": 6,
+          "complexity_score": 0.4720178983271568
+        },
+        "2": {
+          "loss": 2.599937527664104,
+          "accuracy": 35.80694810905893,
+          "assigned_exit": 6,
+          "complexity_score": 0.6358434030236056
+        },
+        "5": {
+          "loss": 2.4830654764154567,
+          "accuracy": 37.986445124617404,
+          "assigned_exit": 6,
+          "complexity_score": 0.6324375391167855
+        }
+      }
+    },
+    {
+      "round": 2,
+      "global_acc": 57.35,
+      "global_loss": 1.5204641396486307,
+      "mean_client_acc": 56.52552458675169,
+      "worst_client_acc": 54.221635883905016,
+      "best_acc_so_far": 57.35,
+      "lr": 0.0005,
+      "round_time_sec": 1278.982407093048,
+      "participating_clients": 6,
+      "model_size_mb": 124.16098022460938,
+      "transmitted_mb": 1489.9317626953125,
+      "per_exit": {
+        "1": {
+          "loss": 4.072160428237915,
+          "accuracy": 9.08
+        },
+        "2": {
+          "loss": 3.2040204574584963,
+          "accuracy": 22.77
+        },
+        "3": {
+          "loss": 2.556158345031738,
+          "accuracy": 35.57
+        },
+        "4": {
+          "loss": 2.133075260734558,
+          "accuracy": 44.4
+        },
+        "5": {
+          "loss": 1.7617506938934326,
+          "accuracy": 52.21
+        },
+        "6": {
+          "loss": 1.5251079650878907,
+          "accuracy": 57.35
+        }
+      },
+      "client_metrics": {
+        "3": {
+          "loss": 1.6183672413149872,
+          "accuracy": 55.56530321307161,
+          "assigned_exit": 6,
+          "complexity_score": 0.65
+        },
+        "2": {
+          "loss": 1.666815965240633,
+          "accuracy": 53.737906772207566,
+          "assigned_exit": 6,
+          "complexity_score": 0.6358434030236056
+        },
+        "5": {
+          "loss": 1.537918965056519,
+          "accuracy": 57.55356362046349,
+          "assigned_exit": 6,
+          "complexity_score": 0.6324375391167855
+        },
+        "4": {
+          "loss": 1.53719623947304,
+          "accuracy": 58.126752664049356,
+          "assigned_exit": 6,
+          "complexity_score": 0.4376292087651852
+        },
+        "1": {
+          "loss": 1.589408811556888,
+          "accuracy": 56.07153591824466,
+          "assigned_exit": 6,
+          "complexity_score": 0.12193321369503009
+        },
+        "0": {
+          "loss": 1.5507851258873198,
+          "accuracy": 56.74872665534805,
+          "assigned_exit": 6,
+          "complexity_score": 0.4720178983271568
+        }
+      }
+    },
+    {
+      "round": 3,
+      "global_acc": 64.07,
+      "global_loss": 1.237661382820033,
+      "mean_client_acc": 64.11162953056753,
+      "worst_client_acc": 62.37906772207564,
+      "best_acc_so_far": 64.07,
+      "lr": 0.0005,
+      "round_time_sec": 1275.7757503986359,
+      "participating_clients": 6,
+      "model_size_mb": 124.16098022460938,
+      "transmitted_mb": 1489.9317626953125,
+      "per_exit": {
+        "1": {
+          "loss": 3.919966002655029,
+          "accuracy": 11.25
+        },
+        "2": {
+          "loss": 2.9182567638397217,
+          "accuracy": 27.9
+        },
+        "3": {
+          "loss": 2.236926281738281,
+          "accuracy": 41.92
+        },
+        "4": {
+          "loss": 1.7843978681564332,
+          "accuracy": 51.72
+        },
+        "5": {
+          "loss": 1.4410535215377807,
+          "accuracy": 59.63
+        },
+        "6": {
+          "loss": 1.242112083721161,
+          "accuracy": 64.07
+        }
+      },
+      "client_metrics": {
+        "2": {
+          "loss": 1.324483571287405,
+          "accuracy": 61.5325417766051,
+          "assigned_exit": 6,
+          "complexity_score": 0.6358434030236056
+        },
+        "1": {
+          "loss": 1.255200509771342,
+          "accuracy": 64.36729786594529,
+          "assigned_exit": 6,
+          "complexity_score": 0.12193321369503009
+        },
+        "5": {
+          "loss": 1.227581133058512,
+          "accuracy": 64.73546130301705,
+          "assigned_exit": 6,
+          "complexity_score": 0.6324375391167855
+        },
+        "0": {
+          "loss": 1.2505554549088234,
+          "accuracy": 63.143746462931524,
+          "assigned_exit": 6,
+          "complexity_score": 0.4720178983271568
+        },
+        "4": {
+          "loss": 1.1738603632836548,
+          "accuracy": 66.77509814918676,
+          "assigned_exit": 6,
+          "complexity_score": 0.4376292087651852
+        },
+        "3": {
+          "loss": 1.325373384994116,
+          "accuracy": 62.353328215813136,
+          "assigned_exit": 6,
+          "complexity_score": 0.65
+        }
+      }
+    },
+    {
+      "round": 4,
+      "global_acc": 67.79,
+      "global_loss": 1.0969556939752796,
+      "mean_client_acc": 68.9642536208929,
+      "worst_client_acc": 66.84943524509266,
+      "best_acc_so_far": 67.79,
+      "lr": 0.0005,
+      "round_time_sec": 1274.997832775116,
+      "participating_clients": 6,
+      "model_size_mb": 124.16098022460938,
+      "transmitted_mb": 1489.9317626953125,
+      "per_exit": {
+        "1": {
+          "loss": 3.818069312286377,
+          "accuracy": 12.89
+        },
+        "2": {
+          "loss": 2.7249580669403075,
+          "accuracy": 31.96
+        },
+        "3": {
+          "loss": 2.0326352743148806,
+          "accuracy": 46.08
+        },
+        "4": {
+          "loss": 1.5888564865112305,
+          "accuracy": 56.14
+        },
+        "5": {
+          "loss": 1.2748549573898316,
+          "accuracy": 63.71
+        },
+        "6": {
+          "loss": 1.1010414614677428,
+          "accuracy": 67.79
+        }
+      },
+      "client_metrics": {
+        "3": {
+          "loss": 1.1490629461724347,
+          "accuracy": 67.32097817743174,
+          "assigned_exit": 6,
+          "complexity_score": 0.65
+        },
+        "1": {
+          "loss": 1.0801538597688254,
+          "accuracy": 68.90592125037571,
+          "assigned_exit": 6,
+          "complexity_score": 0.12193321369503009
+        },
+        "5": {
+          "loss": 1.0325207675342534,
+          "accuracy": 69.73108876257105,
+          "assigned_exit": 6,
+          "complexity_score": 0.6324375391167855
+        },
+        "2": {
+          "loss": 1.1231635516425864,
+          "accuracy": 66.91952506596306,
+          "assigned_exit": 6,
+          "complexity_score": 0.6358434030236056
+        },
+        "4": {
+          "loss": 0.9719002256885514,
+          "accuracy": 72.69770050476724,
+          "assigned_exit": 6,
+          "complexity_score": 0.4376292087651852
+        },
+        "0": {
+          "loss": 1.0849225033321284,
+          "accuracy": 67.1335597057159,
+          "assigned_exit": 6,
+          "complexity_score": 0.4720178983271568
+        }
+      }
+    },
+    {
+      "round": 5,
+      "global_acc": 70.41,
+      "global_loss": 1.003167164476612,
+      "mean_client_acc": 72.77584035343926,
+      "worst_client_acc": 70.98366048908872,
+      "best_acc_so_far": 70.41,
+      "lr": 0.0005,
+      "round_time_sec": 1281.7580888271332,
+      "participating_clients": 6,
+      "model_size_mb": 124.16098022460938,
+      "transmitted_mb": 1489.9317626953125,
+      "per_exit": {
+        "1": {
+          "loss": 3.739359475708008,
+          "accuracy": 14.51
+        },
+        "2": {
+          "loss": 2.597019384384155,
+          "accuracy": 34.73
+        },
+        "3": {
+          "loss": 1.904418704223633,
+          "accuracy": 48.96
+        },
+        "4": {
+          "loss": 1.4654650027275085,
+          "accuracy": 59.39
+        },
+        "5": {
+          "loss": 1.1680465497016908,
+          "accuracy": 66.29
+        },
+        "6": {
+          "loss": 1.0078427349090575,
+          "accuracy": 70.41
+        }
+      },
+      "client_metrics": {
+        "3": {
+          "loss": 0.9983863077517703,
+          "accuracy": 71.26877947143328,
+          "assigned_exit": 6,
+          "complexity_score": 0.65
+        },
+        "0": {
+          "loss": 0.9563146693327363,
+          "accuracy": 71.20826259196377,
+          "assigned_exit": 6,
+          "complexity_score": 0.4720178983271568
+        },
+        "5": {
+          "loss": 0.8896118942493427,
+          "accuracy": 73.97245299519021,
+          "assigned_exit": 6,
+          "complexity_score": 0.6324375391167855
+        },
+        "4": {
+          "loss": 0.8305418141825575,
+          "accuracy": 76.15255187885586,
+          "assigned_exit": 6,
+          "complexity_score": 0.4376292087651852
+        },
+        "1": {
+          "loss": 0.9372767539292368,
+          "accuracy": 72.70814547640516,
+          "assigned_exit": 6,
+          "complexity_score": 0.12193321369503009
+        },
+        "2": {
+          "loss": 0.9518290004818295,
+          "accuracy": 71.88874230430959,
+          "assigned_exit": 6,
+          "complexity_score": 0.6358434030236056
+        }
+      }
+    },
+    {
+      "round": 6,
+      "global_acc": 71.96,
+      "global_loss": 0.9489874356909643,
+      "mean_client_acc": 75.1708079677502,
+      "worst_client_acc": 73.80195196841758,
+      "best_acc_so_far": 71.96,
+      "lr": 0.0005,
+      "round_time_sec": 1273.0009779930115,
+      "participating_clients": 6,
+      "model_size_mb": 124.16098022460938,
+      "transmitted_mb": 1489.9317626953125,
+      "per_exit": {
+        "1": {
+          "loss": 3.6765785205841066,
+          "accuracy": 15.67
+        },
+        "2": {
+          "loss": 2.502548291015625,
+          "accuracy": 36.75
+        },
+        "3": {
+          "loss": 1.807126999282837,
+          "accuracy": 51.66
+        },
+        "4": {
+          "loss": 1.3771917373657228,
+          "accuracy": 61.74
+        },
+        "5": {
+          "loss": 1.099512125301361,
+          "accuracy": 67.84
+        },
+        "6": {
+          "loss": 0.953664195728302,
+          "accuracy": 71.96
+        }
+      },
+      "client_metrics": {
+        "4": {
+          "loss": 0.7291914560957966,
+          "accuracy": 78.48569826135726,
+          "assigned_exit": 6,
+          "complexity_score": 0.4376292087651852
+        },
+        "1": {
+          "loss": 0.8571724968878113,
+          "accuracy": 74.79711451758341,
+          "assigned_exit": 6,
+          "complexity_score": 0.12193321369503009
+        },
+        "2": {
+          "loss": 0.8578826358890785,
+          "accuracy": 74.2854001759015,
+          "assigned_exit": 6,
+          "complexity_score": 0.6358434030236056
+        },
+        "3": {
+          "loss": 0.9137887844378939,
+          "accuracy": 73.72518916547867,
+          "assigned_exit": 6,
+          "complexity_score": 0.65
+        },
+        "5": {
+          "loss": 0.8121033561870841,
+          "accuracy": 75.83078268473983,
+          "assigned_exit": 6,
+          "complexity_score": 0.6324375391167855
+        },
+        "0": {
+          "loss": 0.8644987007420685,
+          "accuracy": 73.5851726089417,
+          "assigned_exit": 6,
+          "complexity_score": 0.4720178983271568
+        }
+      }
+    },
+    {
+      "round": 7,
+      "global_acc": 73.18,
+      "global_loss": 0.9054007054884222,
+      "mean_client_acc": 77.4753070254837,
+      "worst_client_acc": 75.32541029994341,
+      "best_acc_so_far": 73.18,
+      "lr": 0.0005,
+      "round_time_sec": 1273.673672914505,
+      "participating_clients": 6,
+      "model_size_mb": 124.16098022460938,
+      "transmitted_mb": 1489.9317626953125,
+      "per_exit": {
+        "1": {
+          "loss": 3.6306083908081055,
+          "accuracy": 16.4
+        },
+        "2": {
+          "loss": 2.433831114959717,
+          "accuracy": 38.12
+        },
+        "3": {
+          "loss": 1.739569373703003,
+          "accuracy": 53.22
+        },
+        "4": {
+          "loss": 1.318527063369751,
+          "accuracy": 63.14
+        },
+        "5": {
+          "loss": 1.0495626927375794,
+          "accuracy": 69.5
+        },
+        "6": {
+          "loss": 0.9094008105278015,
+          "accuracy": 73.18
+        }
+      },
+      "client_metrics": {
+        "0": {
+          "loss": 0.8010620709253559,
+          "accuracy": 75.43859649122807,
+          "assigned_exit": 6,
+          "complexity_score": 0.4720178983271568
+        },
+        "4": {
+          "loss": 0.6619239418144247,
+          "accuracy": 80.84127874369041,
+          "assigned_exit": 6,
+          "complexity_score": 0.4376292087651852
+        },
+        "5": {
+          "loss": 0.7369980695834575,
+          "accuracy": 78.0389156099694,
+          "assigned_exit": 6,
+          "complexity_score": 0.6324375391167855
+        },
+        "2": {
+          "loss": 0.7766701477918063,
+          "accuracy": 76.77000879507476,
+          "assigned_exit": 6,
+          "complexity_score": 0.6358434030236056
+        },
+        "3": {
+          "loss": 0.8239770227388954,
+          "accuracy": 75.64425923895163,
+          "assigned_exit": 6,
+          "complexity_score": 0.65
+        },
+        "1": {
+          "loss": 0.7738050890105029,
+          "accuracy": 77.05139765554554,
+          "assigned_exit": 6,
+          "complexity_score": 0.12193321369503009
+        }
+      }
+    },
+    {
+      "round": 8,
+      "global_acc": 74.21,
+      "global_loss": 0.8742018349563019,
+      "mean_client_acc": 79.05947033684289,
+      "worst_client_acc": 76.2450481041313,
+      "best_acc_so_far": 74.21,
+      "lr": 0.0005,
+      "round_time_sec": 1273.7783086299896,
+      "participating_clients": 6,
+      "model_size_mb": 124.16098022460938,
+      "transmitted_mb": 1489.9317626953125,
+      "per_exit": {
+        "1": {
+          "loss": 3.5801160995483396,
+          "accuracy": 17.34
+        },
+        "2": {
+          "loss": 2.3681082105636597,
+          "accuracy": 39.41
+        },
+        "3": {
+          "loss": 1.6722097599029542,
+          "accuracy": 55.18
+        },
+        "4": {
+          "loss": 1.256847639942169,
+          "accuracy": 64.71
+        },
+        "5": {
+          "loss": 1.004173780822754,
+          "accuracy": 70.88
+        },
+        "6": {
+          "loss": 0.8769342426300049,
+          "accuracy": 74.21
+        }
+      },
+      "client_metrics": {
+        "3": {
+          "loss": 0.7705153864143004,
+          "accuracy": 76.97115911832438,
+          "assigned_exit": 6,
+          "complexity_score": 0.65
+        },
+        "0": {
+          "loss": 0.7491847077668151,
+          "accuracy": 76.4006791171477,
+          "assigned_exit": 6,
+          "complexity_score": 0.4720178983271568
+        },
+        "4": {
+          "loss": 0.6073824941744246,
+          "accuracy": 82.4116657319125,
+          "assigned_exit": 6,
+          "complexity_score": 0.4376292087651852
+        },
+        "2": {
+          "loss": 0.7062083604887271,
+          "accuracy": 78.17722075637643,
+          "assigned_exit": 6,
+          "complexity_score": 0.6358434030236056
+        },
+        "5": {
+          "loss": 0.6503038566395034,
+          "accuracy": 80.32356799300393,
+          "assigned_exit": 6,
+          "complexity_score": 0.6324375391167855
+        },
+        "1": {
+          "loss": 0.6995370029901505,
+          "accuracy": 79.2756236850015,
+          "assigned_exit": 6,
+          "complexity_score": 0.12193321369503009
+        }
+      }
+    },
+    {
+      "round": 9,
+      "global_acc": 74.87,
+      "global_loss": 0.8521567145480385,
+      "mean_client_acc": 80.56504817868368,
+      "worst_client_acc": 78.26825127334465,
+      "best_acc_so_far": 74.87,
+      "lr": 0.0005,
+      "round_time_sec": 1277.1841711997986,
+      "participating_clients": 6,
+      "model_size_mb": 124.16098022460938,
+      "transmitted_mb": 1489.9317626953125,
+      "per_exit": {
+        "1": {
+          "loss": 3.5336099155426024,
+          "accuracy": 18.24
+        },
+        "2": {
+          "loss": 2.3166508600234987,
+          "accuracy": 40.15
+        },
+        "3": {
+          "loss": 1.6207957912445068,
+          "accuracy": 56.41
+        },
+        "4": {
+          "loss": 1.219553549194336,
+          "accuracy": 65.53
+        },
+        "5": {
+          "loss": 0.9755516717910767,
+          "accuracy": 71.61
+        },
+        "6": {
+          "loss": 0.8550826561927796,
+          "accuracy": 74.87
+        }
+      },
+      "client_metrics": {
+        "4": {
+          "loss": 0.5460091840465351,
+          "accuracy": 83.7801458216489,
+          "assigned_exit": 6,
+          "complexity_score": 0.4376292087651852
+        },
+        "1": {
+          "loss": 0.6476371530516212,
+          "accuracy": 80.52299368800722,
+          "assigned_exit": 6,
+          "complexity_score": 0.12193321369503009
+        },
+        "2": {
+          "loss": 0.6608588830252541,
+          "accuracy": 80.13412489006157,
+          "assigned_exit": 6,
+          "complexity_score": 0.6358434030236056
+        },
+        "0": {
+          "loss": 0.6924029915226201,
+          "accuracy": 78.84833050367855,
+          "assigned_exit": 6,
+          "complexity_score": 0.4720178983271568
+        },
+        "3": {
+          "loss": 0.7149428131418514,
+          "accuracy": 78.61607632415836,
+          "assigned_exit": 6,
+          "complexity_score": 0.65
+        },
+        "5": {
+          "loss": 0.5887155031396877,
+          "accuracy": 82.35679930039353,
+          "assigned_exit": 6,
+          "complexity_score": 0.6324375391167855
+        }
+      }
+    },
+    {
+      "round": 10,
+      "global_acc": 75.35,
+      "global_loss": 0.834674362894855,
+      "mean_client_acc": 81.9945863939991,
+      "worst_client_acc": 80.14997170345218,
+      "best_acc_so_far": 75.35,
+      "lr": 0.0005,
+      "round_time_sec": 1274.093475818634,
+      "participating_clients": 6,
+      "model_size_mb": 124.16098022460938,
+      "transmitted_mb": 1489.9317626953125,
+      "per_exit": {
+        "1": {
+          "loss": 3.4955745552062987,
+          "accuracy": 19.08
+        },
+        "2": {
+          "loss": 2.270232161331177,
+          "accuracy": 41.49
+        },
+        "3": {
+          "loss": 1.575033616065979,
+          "accuracy": 56.96
+        },
+        "4": {
+          "loss": 1.186091580104828,
+          "accuracy": 66.57
+        },
+        "5": {
+          "loss": 0.9536164686203003,
+          "accuracy": 72.1
+        },
+        "6": {
+          "loss": 0.8371979393959046,
+          "accuracy": 75.35
+        }
+      },
+      "client_metrics": {
+        "5": {
+          "loss": 0.578337100874038,
+          "accuracy": 82.67380848272846,
+          "assigned_exit": 6,
+          "complexity_score": 0.6324375391167855
+        },
+        "2": {
+          "loss": 0.5902328286238061,
+          "accuracy": 82.04705364995603,
+          "assigned_exit": 6,
+          "complexity_score": 0.6358434030236056
+        },
+        "0": {
+          "loss": 0.65325532181491,
+          "accuracy": 79.92359932088286,
+          "assigned_exit": 6,
+          "complexity_score": 0.4720178983271568
+        },
+        "3": {
+          "loss": 0.6530875696177963,
+          "accuracy": 80.52418028292576,
+          "assigned_exit": 6,
+          "complexity_score": 0.65
+        },
+        "4": {
+          "loss": 0.4828349496164284,
+          "accuracy": 85.59730790802018,
+          "assigned_exit": 6,
+          "complexity_score": 0.4376292087651852
+        },
+        "1": {
+          "loss": 0.603447383593825,
+          "accuracy": 82.25127742711152,
+          "assigned_exit": 6,
+          "complexity_score": 0.12193321369503009
+        }
+      }
+    },
+    {
+      "round": 11,
+      "global_acc": 76.09,
+      "global_loss": 0.8171076510525956,
+      "mean_client_acc": 83.09964925451217,
+      "worst_client_acc": 80.73005093378607,
+      "best_acc_so_far": 76.09,
+      "lr": 0.0005,
+      "round_time_sec": 1272.7915649414062,
+      "participating_clients": 6,
+      "model_size_mb": 124.16098022460938,
+      "transmitted_mb": 1489.9317626953125,
+      "per_exit": {
+        "1": {
+          "loss": 3.470678691482544,
+          "accuracy": 19.4
+        },
+        "2": {
+          "loss": 2.2253762060165405,
+          "accuracy": 42.51
+        },
+        "3": {
+          "loss": 1.5406786169052125,
+          "accuracy": 57.82
+        },
+        "4": {
+          "loss": 1.1554662178993225,
+          "accuracy": 67.41
+        },
+        "5": {
+          "loss": 0.930631126499176,
+          "accuracy": 73.05
+        },
+        "6": {
+          "loss": 0.8196387747764587,
+          "accuracy": 76.09
+        }
+      },
+      "client_metrics": {
+        "3": {
+          "loss": 0.6048506177534515,
+          "accuracy": 81.97170742405966,
+          "assigned_exit": 6,
+          "complexity_score": 0.65
+        },
+        "4": {
+          "loss": 0.4464249423963597,
+          "accuracy": 86.52832305103757,
+          "assigned_exit": 6,
+          "complexity_score": 0.4376292087651852
+        },
+        "1": {
+          "loss": 0.5739683017810974,
+          "accuracy": 82.37150586113616,
+          "assigned_exit": 6,
+          "complexity_score": 0.12193321369503009
+        },
+        "5": {
+          "loss": 0.5262295100748356,
+          "accuracy": 84.30257979886314,
+          "assigned_exit": 6,
+          "complexity_score": 0.6324375391167855
+        },
+        "2": {
+          "loss": 0.5579053389994639,
+          "accuracy": 82.59674582233949,
+          "assigned_exit": 6,
+          "complexity_score": 0.6358434030236056
+        },
+        "0": {
+          "loss": 0.6219445292262891,
+          "accuracy": 80.34804753820033,
+          "assigned_exit": 6,
+          "complexity_score": 0.4720178983271568
+        }
+      }
+    }
+  ],
+  "final": {
+    "global_accuracy": 76.09,
+    "global_loss": 0.8171076510525956,
+    "best_accuracy": 76.09,
+    "mean_client_accuracy": 83.2452871405946,
+    "worst_client_accuracy": 80.97057159026599,
+    "convergence_round": 11,
+    "total_transmitted_mb": 16389.249389648438,
+    "avg_round_time_sec": 1275.8743414662101,
+    "per_exit": {
+      "1": {
+        "loss": 3.470678691482544,
+        "accuracy": 19.4
+      },
+      "2": {
+        "loss": 2.2253762060165405,
+        "accuracy": 42.51
+      },
+      "3": {
+        "loss": 1.5406786169052125,
+        "accuracy": 57.82
+      },
+      "4": {
+        "loss": 1.1554662178993225,
+        "accuracy": 67.41
+      },
+      "5": {
+        "loss": 0.930631126499176,
+        "accuracy": 73.05
+      },
+      "6": {
+        "loss": 0.8196387747764587,
+        "accuracy": 76.09
+      }
+    },
+    "client_metrics": {
+      "0": {
+        "loss": 0.6163719692807719,
+        "accuracy": 80.97057159026599,
+        "num_samples": 7068,
+        "assigned_exit": 6
+      },
+      "1": {
+        "loss": 0.5658260771989607,
+        "accuracy": 82.89750525999399,
+        "num_samples": 6654,
+        "assigned_exit": 6
+      },
+      "2": {
+        "loss": 0.5572761899563128,
+        "accuracy": 83.09146877748461,
+        "num_samples": 9096,
+        "assigned_exit": 6
+      },
+      "3": {
+        "loss": 0.612593434838457,
+        "accuracy": 81.56596117995394,
+        "num_samples": 9119,
+        "assigned_exit": 6
+      },
+      "4": {
+        "loss": 0.4594738615040557,
+        "accuracy": 86.76388109927089,
+        "num_samples": 8915,
+        "assigned_exit": 6
+      },
+      "5": {
+        "loss": 0.5165884977196,
+        "accuracy": 84.18233493659817,
+        "num_samples": 9148,
+        "assigned_exit": 6
+      }
+    },
+    "adaptive_evaluation": {
+      "fixed_threshold": {
+        "threshold": 0.6,
+        "loss": 1.0184513813332667,
+        "accuracy": 73.43,
+        "exit_counts": [
+          38,
+          1420,
+          2373,
+          2134,
+          1323,
+          2712
+        ],
+        "exit_percentages": [
+          0.38,
+          14.2,
+          23.73,
+          21.34,
+          13.23,
+          27.12
+        ]
+      },
+      "global_resource_aware": {
+        "loss": 1.029372582707224,
+        "accuracy": 73.11,
+        "avg_depth": 4.082599999999999,
+        "compute_saved": 31.956666666666678,
+        "exit_counts": [
+          32,
+          1404,
+          2493,
+          2268,
+          1383,
+          2420
+        ],
+        "exit_percentages": [
+          0.32,
+          14.04,
+          24.93,
+          22.68,
+          13.83,
+          24.2
+        ]
+      },
+      "client_specific": {
+        "loss": 0.6616457811719514,
+        "accuracy": 82.336,
+        "avg_depth": 4.6563,
+        "compute_saved": 22.395,
+        "exit_counts": [
+          22,
+          3181,
+          8187,
+          10777,
+          8236,
+          19597
+        ],
+        "exit_percentages": [
+          0.044,
+          6.362,
+          16.374,
+          21.554,
+          16.472,
+          39.194
+        ],
+        "client_results": {
+          "0": {
+            "threshold": 0.7180044745817892,
+            "loss": 0.725774208349841,
+            "accuracy": 79.98019241652518,
+            "avg_depth": 4.633701188455008,
+            "compute_saved": 22.771646859083194,
+            "exit_counts": [
+              3,
+              434,
+              1275,
+              1492,
+              1097,
+              2767
+            ],
+            "exit_percentages": [
+              0.042444821731748725,
+              6.140350877192983,
+              18.039049235993208,
+              21.1092246745897,
+              15.520656479909452,
+              39.14827391058291
+            ],
+            "complexity_score": 0.4720178983271568,
+            "num_samples": 7068
+          },
+          "1": {
+            "threshold": 0.6304833034237575,
+            "loss": 0.7578695382063205,
+            "accuracy": 80.52299368800722,
+            "avg_depth": 4.373459573189059,
+            "compute_saved": 27.10900711351568,
+            "exit_counts": [
+              3,
+              641,
+              1388,
+              1526,
+              1028,
+              2068
+            ],
+            "exit_percentages": [
+              0.04508566275924256,
+              9.633303276224828,
+              20.859633303276226,
+              22.933573790201383,
+              15.449353772167118,
+              31.079050195371206
+            ],
+            "complexity_score": 0.12193321369503009,
+            "num_samples": 6654
+          },
+          "2": {
+            "threshold": 0.7589608507559014,
+            "loss": 0.6348916461898221,
+            "accuracy": 82.27792436235708,
+            "avg_depth": 4.797273526824978,
+            "compute_saved": 20.045441219583704,
+            "exit_counts": [
+              0,
+              415,
+              1283,
+              1944,
+              1543,
+              3911
+            ],
+            "exit_percentages": [
+              0.0,
+              4.5624450307827615,
+              14.105101143359718,
+              21.37203166226913,
+              16.963500439753737,
+              42.99692172383465
+            ],
+            "complexity_score": 0.6358434030236056,
+            "num_samples": 9096
+          },
+          "3": {
+            "threshold": 0.7625,
+            "loss": 0.6851413895686468,
+            "accuracy": 81.4124355740761,
+            "avg_depth": 4.793398398947253,
+            "compute_saved": 20.110026684212457,
+            "exit_counts": [
+              6,
+              513,
+              1272,
+              1805,
+              1495,
+              4028
+            ],
+            "exit_percentages": [
+              0.06579668823335892,
+              5.625616843952188,
+              13.94889790547209,
+              19.793837043535476,
+              16.39434148481193,
+              44.171510033994956
+            ],
+            "complexity_score": 0.65,
+            "num_samples": 9119
+          },
+          "4": {
+            "threshold": 0.7094073021912963,
+            "loss": 0.5855030421699796,
+            "accuracy": 85.41783510936624,
+            "avg_depth": 4.516208637128435,
+            "compute_saved": 24.72985604785941,
+            "exit_counts": [
+              7,
+              689,
+              1533,
+              2156,
+              1526,
+              3004
+            ],
+            "exit_percentages": [
+              0.07851934941110487,
+              7.728547392035894,
+              17.19573752103197,
+              24.183959618620303,
+              17.117218171620863,
+              33.69601794727986
+            ],
+            "complexity_score": 0.4376292087651852,
+            "num_samples": 8915
+          },
+          "5": {
+            "threshold": 0.7581093847791963,
+            "loss": 0.6194922038250499,
+            "accuracy": 83.44993441189331,
+            "avg_depth": 4.739177962396152,
+            "compute_saved": 21.013700626730802,
+            "exit_counts": [
+              3,
+              489,
+              1436,
+              1854,
+              1547,
+              3819
+            ],
+            "exit_percentages": [
+              0.03279405334499344,
+              5.345430695233931,
+              15.697420201136861,
+              20.266724967205946,
+              16.910800174901617,
+              41.74682990817665
+            ],
+            "complexity_score": 0.6324375391167855,
+            "num_samples": 9148
+          }
+        }
+      }
+    }
+  }
+}
