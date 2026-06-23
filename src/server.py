@@ -824,6 +824,332 @@ class Server:
 
         return result
 
+
+    def _generate_pgd_images(
+        self,
+        images,
+        labels,
+        epsilon=0.001,
+        alpha=0.0002,
+        steps=10,
+        random_start=False,
+    ):
+        """
+        Generate PGD adversarial images against the full-depth classifier.
+
+        PGD is an iterative projected attack:
+            x_0 = x + Uniform(-epsilon, epsilon)  optional
+            x_{t+1} = Proj_{B_epsilon(x)}(x_t + alpha * sign(grad_x loss))
+
+        The attack is used only during evaluation, not training.
+        """
+        self.global_model.eval()
+
+        original_images = images.detach().clone().to(self.device)
+        labels = labels.to(self.device)
+
+        if random_start:
+            adv_images = original_images + torch.empty_like(original_images).uniform_(
+                -epsilon,
+                epsilon,
+            )
+            adv_images = torch.clamp(adv_images, 0.0, 1.0)
+        else:
+            adv_images = original_images.clone()
+
+        for _ in range(int(steps)):
+            adv_images = adv_images.detach().clone()
+            adv_images.requires_grad = True
+
+            outputs = self.global_model.forward_until_exit(
+                adv_images,
+                max_exit=self.global_model.depth - 1,
+            )
+            logits = outputs[-1]
+            loss = F.cross_entropy(logits, labels)
+
+            self.global_model.zero_grad(set_to_none=True)
+            loss.backward()
+
+            with torch.no_grad():
+                adv_images = adv_images + alpha * adv_images.grad.sign()
+                perturbation = torch.clamp(
+                    adv_images - original_images,
+                    min=-epsilon,
+                    max=epsilon,
+                )
+                adv_images = torch.clamp(original_images + perturbation, 0.0, 1.0)
+
+        return adv_images.detach()
+
+    def evaluate_adaptive_on_pgd(
+        self,
+        testloader,
+        epsilon=0.001,
+        alpha=0.0002,
+        steps=10,
+        random_start=False,
+        method="fixed",
+        threshold=0.6,
+        base_threshold=0.6,
+        min_threshold=0.45,
+        max_threshold=0.95,
+        difficulty_weight=0.25,
+        robustness_weight=0.20,
+        resource_weight=0.10,
+    ):
+        """
+        Evaluate an early-exit method under PGD attack.
+
+        Supported methods:
+        - fixed
+        - global
+        - robustness
+        """
+        self.global_model.eval()
+        criterion = torch.nn.CrossEntropyLoss()
+
+        total_loss = 0.0
+        correct = 0
+        total = 0
+
+        d = self.global_model.depth
+        exit_counts = [0] * d
+
+        for images, labels in testloader:
+            images, labels = images.to(self.device), labels.to(self.device)
+            adv_images = self._generate_pgd_images(
+                images,
+                labels,
+                epsilon=epsilon,
+                alpha=alpha,
+                steps=steps,
+                random_start=random_start,
+            )
+
+            with torch.no_grad():
+                if method == "fixed":
+                    final_logits, exit_indices = self.global_model.forward_adaptive(
+                        adv_images,
+                        threshold=threshold,
+                    )
+                    title = (
+                        f"PGD Fixed Threshold | eps={epsilon}, alpha={alpha}, "
+                        f"steps={steps}, threshold={threshold}"
+                    )
+
+                elif method == "global":
+                    final_logits, exit_indices = self.global_model.forward_adaptive_resource_aware(
+                        adv_images,
+                        base_threshold=base_threshold,
+                        min_threshold=min_threshold,
+                        max_threshold=max_threshold,
+                        difficulty_weight=difficulty_weight,
+                        resource_weight=resource_weight,
+                    )
+                    title = (
+                        f"PGD Resource-Aware Global Adaptive | eps={epsilon}, "
+                        f"alpha={alpha}, steps={steps}, base={base_threshold}"
+                    )
+
+                elif method == "robustness":
+                    final_logits, exit_indices = self.global_model.forward_adaptive_robustness_aware(
+                        adv_images,
+                        base_threshold=base_threshold,
+                        min_threshold=min_threshold,
+                        max_threshold=max_threshold,
+                        difficulty_weight=difficulty_weight,
+                        robustness_weight=robustness_weight,
+                        resource_weight=resource_weight,
+                    )
+                    title = (
+                        f"PGD Robustness-Aware Adaptive | eps={epsilon}, "
+                        f"alpha={alpha}, steps={steps}, base={base_threshold}, "
+                        f"rob_w={robustness_weight}"
+                    )
+
+                else:
+                    raise ValueError("method must be one of: 'fixed', 'global', 'robustness'")
+
+                loss = criterion(final_logits, labels)
+                total_loss += loss.item()
+
+                _, predicted = final_logits.max(1)
+                total += labels.size(0)
+                correct += predicted.eq(labels).sum().item()
+
+                for e in exit_indices:
+                    exit_counts[e.item()] += 1
+
+        result = self._summarize_exit_result(
+            total_loss=total_loss,
+            correct=correct,
+            total=total,
+            exit_counts=exit_counts,
+            num_batches=len(testloader),
+        )
+
+        self._print_exit_result(title=title, result=result)
+        return result
+
+    def evaluate_client_specific_on_pgd(
+        self,
+        clients,
+        epsilon=0.001,
+        alpha=0.0002,
+        steps=10,
+        random_start=False,
+        base_threshold=0.6,
+        min_threshold=0.45,
+        max_threshold=0.95,
+        difficulty_weight=0.25,
+        robustness_weight=0.0,
+    ):
+        """
+        Evaluate client-specific thresholds under PGD attack.
+
+        The client threshold is:
+            T_i = clip(T_base + lambda_d * complexity_i + lambda_r * complexity_i)
+
+        This keeps the client-specific behavior aligned with the robustness-aware
+        thresholding idea: more complex clients receive stricter exit thresholds.
+        """
+        self.global_model.eval()
+        criterion = torch.nn.CrossEntropyLoss()
+
+        d = self.global_model.depth
+        all_client_results = {}
+
+        total_correct = 0
+        total_samples = 0
+        weighted_loss_sum = 0.0
+        global_exit_counts = [0] * d
+
+        for client in clients:
+            complexity = float(client.complexity_score)
+            client_threshold = (
+                base_threshold
+                + difficulty_weight * complexity
+                + robustness_weight * complexity
+            )
+            client_threshold = max(min_threshold, min(max_threshold, client_threshold))
+
+            loader = client.get_dataloader(batch_size=128, shuffle=False)
+
+            client_loss = 0.0
+            client_correct = 0
+            client_total = 0
+            client_exit_counts = [0] * d
+
+            for images, labels in loader:
+                images, labels = images.to(self.device), labels.to(self.device)
+                adv_images = self._generate_pgd_images(
+                    images,
+                    labels,
+                    epsilon=epsilon,
+                    alpha=alpha,
+                    steps=steps,
+                    random_start=random_start,
+                )
+
+                with torch.no_grad():
+                    final_logits, exit_indices = self.global_model.forward_adaptive_client_specific(
+                        adv_images,
+                        client_threshold=client_threshold,
+                    )
+
+                    loss = criterion(final_logits, labels)
+                    client_loss += loss.item()
+
+                    _, predicted = final_logits.max(1)
+                    client_total += labels.size(0)
+                    client_correct += predicted.eq(labels).sum().item()
+
+                    for e in exit_indices:
+                        idx = e.item()
+                        client_exit_counts[idx] += 1
+                        global_exit_counts[idx] += 1
+
+            client_accuracy = (
+                100.0 * client_correct / client_total if client_total > 0 else 0.0
+            )
+            avg_client_loss = client_loss / len(loader) if len(loader) > 0 else 0.0
+
+            client_avg_exit = (
+                sum(i * c for i, c in enumerate(client_exit_counts)) / client_total
+                if client_total > 0
+                else (d - 1)
+            )
+            client_avg_depth = client_avg_exit + 1
+            client_compute_saved = (1 - client_avg_depth / d) * 100
+
+            exit_percentages = [
+                100.0 * c / client_total if client_total > 0 else 0.0
+                for c in client_exit_counts
+            ]
+
+            all_client_results[client.client_id] = {
+                "threshold": client_threshold,
+                "loss": avg_client_loss,
+                "accuracy": client_accuracy,
+                "avg_depth": client_avg_depth,
+                "compute_saved": client_compute_saved,
+                "exit_counts": client_exit_counts,
+                "exit_percentages": exit_percentages,
+                "complexity_score": complexity,
+                "num_samples": int(client_total),
+            }
+
+            total_correct += client_correct
+            total_samples += client_total
+            weighted_loss_sum += avg_client_loss * client_total
+
+        global_accuracy = 100.0 * total_correct / total_samples if total_samples > 0 else 0.0
+        global_loss = weighted_loss_sum / total_samples if total_samples > 0 else 0.0
+
+        avg_exit = (
+            sum(i * c for i, c in enumerate(global_exit_counts)) / total_samples
+            if total_samples > 0
+            else (d - 1)
+        )
+        avg_depth = avg_exit + 1
+        compute_saved = (1 - avg_depth / d) * 100
+
+        global_exit_percentages = [
+            100.0 * c / total_samples if total_samples > 0 else 0.0
+            for c in global_exit_counts
+        ]
+
+        result = {
+            "loss": global_loss,
+            "accuracy": global_accuracy,
+            "avg_depth": avg_depth,
+            "compute_saved": compute_saved,
+            "exit_counts": global_exit_counts,
+            "exit_percentages": global_exit_percentages,
+            "client_results": all_client_results,
+        }
+
+        self._print_exit_result(
+            title=(
+                f"PGD Client-Specific Adaptive | eps={epsilon}, alpha={alpha}, "
+                f"steps={steps}, base={base_threshold}, rob_w={robustness_weight}"
+            ),
+            result=result,
+        )
+
+        print("    Client-specific PGD thresholds:")
+        for cid, metrics in sorted(all_client_results.items()):
+            print(
+                f"      Client {cid}: threshold={metrics['threshold']:.3f}, "
+                f"acc={metrics['accuracy']:.2f}%, "
+                f"avg_depth={metrics['avg_depth']:.2f}/6, "
+                f"saved={metrics['compute_saved']:.1f}%"
+            )
+
+        return result
+
+
     def evaluate_on_clients(self, clients):
         global_weights = self.get_weights()
         client_metrics = {}
