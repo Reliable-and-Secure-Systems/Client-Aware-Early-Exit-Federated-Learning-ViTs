@@ -229,9 +229,45 @@ def get_args():
     )
     parser.add_argument(
         "--fgsm_epsilons",
-        type=str,
-        default="0.01,0.03,0.05",
-        help="Comma-separated epsilon values for FGSM robustness evaluation, e.g. 0.01,0.03,0.05.",
+        nargs="*",
+        default=["0.0001", "0.001", "0.01", "0.03", "0.05"],
+        help=(
+            "FGSM epsilon values. Accepts either comma-separated or space-separated values, "
+            "e.g. --fgsm_epsilons 0.0001 0.001 0.01 or --fgsm_epsilons 0.0001,0.001,0.01."
+        ),
+    )
+    parser.add_argument(
+        "--pgd_eval",
+        action="store_true",
+        default=False,
+        help="Run PGD robustness evaluation at the end.",
+    )
+    parser.add_argument(
+        "--pgd_epsilons",
+        nargs="*",
+        default=["0.0001", "0.001", "0.01"],
+        help=(
+            "PGD epsilon values. Accepts either comma-separated or space-separated values. "
+            "For CIFAR-style normalized inputs, start with small values such as 0.0001 and 0.001."
+        ),
+    )
+    parser.add_argument(
+        "--pgd_alpha",
+        type=float,
+        default=0.0002,
+        help="PGD step size. Should normally be smaller than epsilon; e.g. 0.00002 for eps=0.0001 or 0.0002 for eps=0.001.",
+    )
+    parser.add_argument(
+        "--pgd_steps",
+        type=int,
+        default=10,
+        help="Number of PGD iterations.",
+    )
+    parser.add_argument(
+        "--pgd_random_start",
+        action="store_true",
+        default=False,
+        help="Use random initialization within the epsilon ball for PGD.",
     )
 
     parser.add_argument(
@@ -325,19 +361,20 @@ def get_args():
     args.adaptive_resource_weight = float(max(0.0, args.adaptive_resource_weight))
     args.robustness_weight = float(max(0.0, args.robustness_weight))
 
-    parsed_epsilons = []
-    for raw_eps in str(args.fgsm_epsilons).split(","):
-        raw_eps = raw_eps.strip()
-        if not raw_eps:
-            continue
-        try:
-            eps = float(raw_eps)
-        except ValueError:
-            raise SystemExit(f"Invalid FGSM epsilon value: {raw_eps!r}")
-        if eps < 0:
-            raise SystemExit(f"FGSM epsilon must be non-negative, got: {eps}")
-        parsed_epsilons.append(eps)
-    args.fgsm_epsilons = parsed_epsilons or [0.01, 0.03, 0.05]
+    args.fgsm_epsilons = parse_float_list(args.fgsm_epsilons, "FGSM epsilon") or [
+        0.0001,
+        0.001,
+        0.01,
+        0.03,
+        0.05,
+    ]
+    args.pgd_epsilons = parse_float_list(args.pgd_epsilons, "PGD epsilon") or [
+        0.0001,
+        0.001,
+        0.01,
+    ]
+    args.pgd_alpha = float(max(0.0, args.pgd_alpha))
+    args.pgd_steps = max(1, int(args.pgd_steps))
 
     return args
 
@@ -366,6 +403,39 @@ def apply_min_exit_floor(assignments: dict[int, int], min_exit: int, model_depth
     if min_exit <= 1:
         return dict(assignments)
     return {cid: min(model_depth, max(int(exit_idx), int(min_exit))) for cid, exit_idx in assignments.items()}
+
+
+def parse_float_list(raw_values, arg_name):
+    """
+    Parse comma-separated or space-separated float CLI values.
+
+    Examples accepted:
+      --fgsm_epsilons 0.0001,0.001,0.01
+      --fgsm_epsilons 0.0001 0.001 0.01
+    """
+    if raw_values is None:
+        return []
+
+    if isinstance(raw_values, (float, int)):
+        raw_values = [str(raw_values)]
+    elif isinstance(raw_values, str):
+        raw_values = [raw_values]
+
+    parsed = []
+    for item in raw_values:
+        for token in str(item).split(","):
+            token = token.strip()
+            if not token:
+                continue
+            try:
+                value = float(token)
+            except ValueError:
+                raise SystemExit(f"Invalid {arg_name} value: {token!r}")
+            if value < 0:
+                raise SystemExit(f"{arg_name} values must be non-negative, got: {value}")
+            parsed.append(value)
+
+    return parsed
 
 
 def set_seed(seed):
@@ -683,6 +753,69 @@ def should_stop_early(results_log, current_acc, round_number, args):
     return False, ""
 
 
+def build_threshold_methodology(args):
+    """
+    Structured methodology notes saved into the JSON result file so the report can
+    clearly explain how each thresholding method works.
+    """
+    return {
+        "fixed_threshold": {
+            "description": "A sample exits at the first branch where max softmax confidence exceeds a fixed threshold.",
+            "rule": "exit if max(p_l(y|x)) >= T_fixed",
+            "threshold": args.fixed_threshold,
+        },
+        "global_resource_aware": {
+            "description": (
+                "A global adaptive rule changes the threshold per input using uncertainty-based "
+                "difficulty and a resource-saving term."
+            ),
+            "rule": "T_l(x) = clip(T_base + lambda_d * Difficulty_l(x) - lambda_c * Resource_l, T_min, T_max)",
+            "difficulty": "Difficulty is computed from predictive uncertainty, using normalized entropy and low confidence.",
+            "resource_term": "The resource term lowers the threshold at shallower exits to encourage computation saving.",
+            "base_threshold": args.adaptive_base_threshold,
+            "difficulty_weight": args.adaptive_difficulty_weight,
+            "resource_weight": args.adaptive_resource_weight,
+        },
+        "client_specific": {
+            "description": (
+                "Each client receives a threshold based on its local data complexity score. "
+                "More heterogeneous or difficult clients use higher thresholds and therefore tend to exit deeper."
+            ),
+            "rule": "T_i = clip(T_base + lambda_d * S_i, T_min, T_max)",
+            "client_complexity": "S_i is the client complexity score estimated from label entropy and shallow-exit confidence.",
+            "base_threshold": args.adaptive_base_threshold,
+            "difficulty_weight": args.adaptive_difficulty_weight,
+        },
+        "robustness_aware": {
+            "description": (
+                "The proposed method incorporates robustness risk into threshold selection. "
+                "Samples with high uncertainty or low confidence are treated as more fragile and are pushed to deeper exits."
+            ),
+            "rule": "T_l(x) = clip(T_base + lambda_d * Difficulty_l(x) + lambda_r * RobustnessRisk_l(x) - lambda_c * Resource_l, T_min, T_max)",
+            "robustness_risk": "Robustness risk is estimated from uncertainty indicators such as normalized entropy and low confidence.",
+            "intuition": "Higher robustness risk increases the threshold, preventing fragile samples from exiting too early.",
+            "base_threshold": args.adaptive_base_threshold,
+            "difficulty_weight": args.adaptive_difficulty_weight,
+            "robustness_weight": args.robustness_weight,
+            "resource_weight": args.adaptive_resource_weight,
+        },
+        "attacks": {
+            "fgsm": {
+                "description": "Single-step gradient sign attack used only during evaluation.",
+                "epsilons": args.fgsm_epsilons,
+            },
+            "pgd": {
+                "description": "Iterative projected gradient attack used only during evaluation.",
+                "enabled": args.pgd_eval,
+                "epsilons": args.pgd_epsilons,
+                "alpha": args.pgd_alpha,
+                "steps": args.pgd_steps,
+                "random_start": args.pgd_random_start,
+            },
+        },
+    }
+
+
 def main():
     args = get_args()
     set_seed(args.seed)
@@ -719,6 +852,11 @@ def main():
         f"ViT: dim={args.embed_dim} depth={args.depth} heads={args.num_heads} mlp_drop={args.mlp_drop}  |  "
         f"RandAugment: {args.use_randaugment}  |  Mixup: {args.mixup_alpha}  |  CutMix: {args.cutmix_alpha}  |  "
         f"DropPath: {args.drop_path}"
+    )
+    print(
+        f"Robustness eval: {args.robustness_eval} | FGSM eps: {args.fgsm_epsilons} | "
+        f"PGD eval: {args.pgd_eval} | PGD eps: {args.pgd_epsilons} | "
+        f"PGD alpha: {args.pgd_alpha} | PGD steps: {args.pgd_steps}"
     )
     print()
 
@@ -830,7 +968,7 @@ def main():
 
     current_lr = args.lr
     best_accuracy = 0.0
-    results_log = {"args": vars(args), "rounds": [], "final": {}}
+    results_log = {"args": vars(args), "methodology": build_threshold_methodology(args), "rounds": [], "final": {}}
 
     for round_idx in range(args.rounds):
         round_start_time = time.time()
@@ -1225,6 +1363,69 @@ def main():
                         robustness_weight=args.robustness_weight,
                     ),
                 }
+
+            if args.pgd_eval:
+                adaptive_results["pgd"] = {}
+                for epsilon in args.pgd_epsilons:
+                    eps_key = str(epsilon)
+                    print(
+                        f"\n  PGD ROBUSTNESS EVALUATION | epsilon={epsilon}, "
+                        f"alpha={args.pgd_alpha}, steps={args.pgd_steps}"
+                    )
+                    print("-" * 50)
+
+                    adaptive_results["pgd"][eps_key] = {
+                        "fixed_threshold": server.evaluate_adaptive_on_pgd(
+                            test_loader,
+                            epsilon=epsilon,
+                            alpha=args.pgd_alpha,
+                            steps=args.pgd_steps,
+                            random_start=args.pgd_random_start,
+                            method="fixed",
+                            threshold=args.fixed_threshold,
+                        ),
+                        "global_resource_aware": server.evaluate_adaptive_on_pgd(
+                            test_loader,
+                            epsilon=epsilon,
+                            alpha=args.pgd_alpha,
+                            steps=args.pgd_steps,
+                            random_start=args.pgd_random_start,
+                            method="global",
+                            base_threshold=args.adaptive_base_threshold,
+                            min_threshold=args.adaptive_min_threshold,
+                            max_threshold=args.adaptive_max_threshold,
+                            difficulty_weight=args.adaptive_difficulty_weight,
+                            resource_weight=args.adaptive_resource_weight,
+                        ),
+                        "robustness_aware": server.evaluate_adaptive_on_pgd(
+                            test_loader,
+                            epsilon=epsilon,
+                            alpha=args.pgd_alpha,
+                            steps=args.pgd_steps,
+                            random_start=args.pgd_random_start,
+                            method="robustness",
+                            base_threshold=args.adaptive_base_threshold,
+                            min_threshold=args.adaptive_min_threshold,
+                            max_threshold=args.adaptive_max_threshold,
+                            difficulty_weight=args.adaptive_difficulty_weight,
+                            robustness_weight=args.robustness_weight,
+                            resource_weight=args.adaptive_resource_weight,
+                        ),
+                        "client_specific": server.evaluate_client_specific_on_pgd(
+                            clients,
+                            epsilon=epsilon,
+                            alpha=args.pgd_alpha,
+                            steps=args.pgd_steps,
+                            random_start=args.pgd_random_start,
+                            base_threshold=args.adaptive_base_threshold,
+                            min_threshold=args.adaptive_min_threshold,
+                            max_threshold=args.adaptive_max_threshold,
+                            difficulty_weight=args.adaptive_difficulty_weight,
+                            robustness_weight=args.robustness_weight,
+                        ),
+                    }
+            else:
+                print("\n  PGD evaluations disabled. Use --pgd_eval to enable.")
         else:
             print("  Robustness-aware / FGSM evaluations disabled. Use --robustness_eval to enable.")
     else:
@@ -1305,8 +1506,6 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
 
 
 
