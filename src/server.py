@@ -1,6 +1,7 @@
 import torch
 import torch.nn.functional as F
 import copy
+import time
 from models.vit import get_vit_cifar, EXIT_THRESHOLD
 
 
@@ -188,6 +189,15 @@ class Server:
             "exit_percentages": exit_percentages,
         }
 
+
+    def _attach_timing(self, result, start_time, total):
+        elapsed = time.perf_counter() - start_time
+        result["inference_time_sec"] = elapsed
+        result["inference_time_ms_per_sample"] = (
+            1000.0 * elapsed / total if total > 0 else 0.0
+        )
+        return result
+
     def _print_exit_result(self, title, result):
         d = self.global_model.depth
         print(f"\n  [{title}]")
@@ -196,11 +206,73 @@ class Server:
             f"Avg Exit Layer: {result['avg_depth']:.2f}/{d}  |  "
             f"Compute Saved: {result['compute_saved']:.1f}%"
         )
+        if "inference_time_ms_per_sample" in result:
+            print(
+                f"    Inference Time: {result['inference_time_ms_per_sample']:.4f} ms/sample  |  "
+                f"Total: {result.get('inference_time_sec', 0.0):.3f} sec"
+            )
         print("    Exit Distribution:")
         for i, count in enumerate(result["exit_counts"]):
             pct = result["exit_percentages"][i]
             bar = '█' * int(pct / 3) + '░' * (33 - int(pct / 3))
             print(f"      Exit {i+1}: {bar} {count:5d} ({pct:.1f}%)")
+
+
+    def evaluate_full_depth_baseline(self, testloader):
+        """
+        Full-depth baseline inference.
+
+        This is the original network without early-exit decision making:
+        every sample is forced through the deepest exit. Use this row as
+        "Baseline ViT / No Early Exit" in the supervisor's comparison table.
+        """
+        self.global_model.eval()
+        criterion = torch.nn.CrossEntropyLoss()
+        start_time = time.perf_counter()
+
+        total_loss = 0.0
+        correct = 0
+        total = 0
+
+        d = self.global_model.depth
+        exit_counts = [0] * d
+
+        with torch.no_grad():
+            for images, labels in testloader:
+                images, labels = images.to(self.device), labels.to(self.device)
+
+                outputs = self.global_model.forward_until_exit(
+                    images,
+                    max_exit=d - 1,
+                )
+                final_logits = outputs[-1]
+
+                loss = criterion(final_logits, labels)
+                total_loss += loss.item()
+
+                _, predicted = final_logits.max(1)
+                total += labels.size(0)
+                correct += predicted.eq(labels).sum().item()
+
+                # Full-depth baseline always exits at the deepest layer.
+                exit_counts[d - 1] += labels.size(0)
+
+        result = self._summarize_exit_result(
+            total_loss=total_loss,
+            correct=correct,
+            total=total,
+            exit_counts=exit_counts,
+            num_batches=len(testloader),
+        )
+        self._attach_timing(result, start_time, total)
+
+        self._print_exit_result(
+            title="Full-Depth Baseline ViT | No Early Exit",
+            result=result,
+        )
+
+        return result
+
 
     def evaluate_adaptive(self, testloader, threshold=EXIT_THRESHOLD):
         """
@@ -208,6 +280,7 @@ class Server:
         """
         self.global_model.eval()
         criterion = torch.nn.CrossEntropyLoss()
+        start_time = time.perf_counter()
 
         total_loss = 0.0
         correct = 0
@@ -251,6 +324,7 @@ class Server:
             exit_counts=exit_counts,
             num_batches=len(testloader),
         )
+        self._attach_timing(result, start_time, total)
 
         per_class_acc = {}
         for i in range(self.num_classes):
@@ -263,6 +337,8 @@ class Server:
             title=f"Fixed Threshold Early Exit | threshold={threshold}",
             result=result,
         )
+
+        self.last_evaluation_result = result
 
         return (
             result["loss"],
@@ -289,6 +365,7 @@ class Server:
         """
         self.global_model.eval()
         criterion = torch.nn.CrossEntropyLoss()
+        start_time = time.perf_counter()
 
         total_loss = 0.0
         correct = 0
@@ -327,6 +404,7 @@ class Server:
             exit_counts=exit_counts,
             num_batches=len(testloader),
         )
+        self._attach_timing(result, start_time, total)
 
         self._print_exit_result(
             title=(
@@ -358,6 +436,7 @@ class Server:
         """
         self.global_model.eval()
         criterion = torch.nn.CrossEntropyLoss()
+        start_time = time.perf_counter()
 
         d = self.global_model.depth
 
@@ -456,6 +535,7 @@ class Server:
             "exit_percentages": global_exit_percentages,
             "client_results": all_client_results,
         }
+        self._attach_timing(result, start_time, total_samples)
 
         self._print_exit_result(
             title=(
@@ -495,6 +575,7 @@ class Server:
         """
         self.global_model.eval()
         criterion = torch.nn.CrossEntropyLoss()
+        start_time = time.perf_counter()
 
         total_loss = 0.0
         correct = 0
@@ -534,6 +615,7 @@ class Server:
             exit_counts=exit_counts,
             num_batches=len(testloader),
         )
+        self._attach_timing(result, start_time, total)
 
         self._print_exit_result(
             title=(
@@ -598,6 +680,7 @@ class Server:
         """
         self.global_model.eval()
         criterion = torch.nn.CrossEntropyLoss()
+        start_time = time.perf_counter()
 
         total_loss = 0.0
         correct = 0
@@ -669,6 +752,7 @@ class Server:
             exit_counts=exit_counts,
             num_batches=len(testloader),
         )
+        self._attach_timing(result, start_time, total)
 
         self._print_exit_result(title=title, result=result)
 
@@ -698,6 +782,7 @@ class Server:
         """
         self.global_model.eval()
         criterion = torch.nn.CrossEntropyLoss()
+        start_time = time.perf_counter()
 
         d = self.global_model.depth
         all_client_results = {}
@@ -804,6 +889,7 @@ class Server:
             "exit_percentages": global_exit_percentages,
             "client_results": all_client_results,
         }
+        self._attach_timing(result, start_time, total_samples)
 
         self._print_exit_result(
             title=(
@@ -908,6 +994,7 @@ class Server:
         """
         self.global_model.eval()
         criterion = torch.nn.CrossEntropyLoss()
+        start_time = time.perf_counter()
 
         total_loss = 0.0
         correct = 0
@@ -1016,6 +1103,7 @@ class Server:
         """
         self.global_model.eval()
         criterion = torch.nn.CrossEntropyLoss()
+        start_time = time.perf_counter()
 
         d = self.global_model.depth
         all_client_results = {}
@@ -1129,6 +1217,7 @@ class Server:
             "exit_percentages": global_exit_percentages,
             "client_results": all_client_results,
         }
+        self._attach_timing(result, start_time, total_samples)
 
         self._print_exit_result(
             title=(

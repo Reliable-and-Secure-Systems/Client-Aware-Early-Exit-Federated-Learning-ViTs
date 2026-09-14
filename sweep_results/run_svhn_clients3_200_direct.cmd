@@ -1,6 +1,0 @@
-@echo off
-cd /d "C:\Users\thesis\Federated-learning-main"
-echo START %DATE% %TIME% > "C:\Users\thesis\Federated-learning-main\sweep_results\svhn_clients3_rounds200_seed42_direct.out.log"
-echo START %DATE% %TIME% > "C:\Users\thesis\Federated-learning-main\sweep_results\svhn_clients3_rounds200_seed42_direct.err.log"
-"C:\Users\sahar\.pyenv\pyenv-win\versions\3.12.2\python.exe" -u main.py --dataset svhn --data_root C:\tmp\fl_data --non_iid --partition_strategy tiered --random_ratio 0.4 --num_users 3 --rounds 200 --epochs 5 --local_bs 128 --lr 0.001 --seed 42 --device auto --exit_assignment complexity --allocation_policy complexity_deeper --min_exit 3 --warmup_full_rounds 10 --full_depth_every 5 --reassign_interval 10 --server_momentum 0.5 --distill_weight 0.2 --distill_temp 3.0 --fedprox_mu 0.0 --drop_path 0.1 --attn_drop 0.0 --mixup_alpha 0.2 --cutmix_alpha 0.0 --save_results "C:\Users\thesis\Federated-learning-main\sweep_results\svhn_clients3_rounds200_seed42.json" >> "C:\Users\thesis\Federated-learning-main\sweep_results\svhn_clients3_rounds200_seed42_direct.out.log" 2>> "C:\Users\thesis\Federated-learning-main\sweep_results\svhn_clients3_rounds200_seed42_direct.err.log"
-echo EXITCODE %ERRORLEVEL% %DATE% %TIME% >> "C:\Users\thesis\Federated-learning-main\sweep_results\svhn_clients3_rounds200_seed42_direct.err.log"

@@ -21,7 +21,7 @@ def get_args():
         "--dataset",
         type=str,
         default="cifar10",
-        choices=["cifar10", "cifar100", "svhn", "fmnist"],
+        choices=["cifar10", "cifar100", "svhn", "fmnist", "tinyimagenet"],
         help="Dataset to use.",
     )
     parser.add_argument("--data_root", type=str, default="./data", help="Directory used for downloaded datasets")
@@ -165,6 +165,27 @@ def get_args():
         help="Re-compute client complexities and reassign exits every N rounds. 0 = disabled.",
     )
     parser.add_argument("--save_results", type=str, default="", help="Path to save JSON results. Empty = no save.")
+    parser.add_argument(
+        "--exit_flops_gflops",
+        nargs="*",
+        default=[],
+        help=(
+            "Optional per-exit inference FLOPs in GFLOPs, ordered from exit 1 to exit depth. "
+            "Used only to populate the final summary table."
+        ),
+    )
+    parser.add_argument(
+        "--training_flops_per_client_round_tflops",
+        type=float,
+        default=0.0,
+        help="Optional estimated training FLOPs per client per FL round in TFLOPs.",
+    )
+    parser.add_argument(
+        "--energy_note",
+        type=str,
+        default="not_measured",
+        help="Optional energy/power-consumption note for the final table.",
+    )
 
     parser.add_argument(
         "--adaptive_eval",
@@ -375,6 +396,8 @@ def get_args():
     ]
     args.pgd_alpha = float(max(0.0, args.pgd_alpha))
     args.pgd_steps = max(1, int(args.pgd_steps))
+    args.exit_flops_gflops = parse_float_list(args.exit_flops_gflops, "exit FLOPs") or []
+    args.training_flops_per_client_round_tflops = float(max(0.0, args.training_flops_per_client_round_tflops))
 
     return args
 
@@ -813,6 +836,109 @@ def build_threshold_methodology(args):
                 "random_start": args.pgd_random_start,
             },
         },
+    }
+
+
+def _avg_inference_flops_from_exit_distribution(exit_percentages, exit_flops_gflops):
+    if not exit_percentages or not exit_flops_gflops:
+        return None
+    n = min(len(exit_percentages), len(exit_flops_gflops))
+    return float(sum((exit_percentages[i] / 100.0) * exit_flops_gflops[i] for i in range(n)))
+
+
+def _method_summary_row(method_name, result, args, attack_results=None):
+    """Create one row for the final thesis comparison table."""
+    if result is None:
+        result = {}
+
+    exit_percentages = result.get("exit_percentages", [])
+    row = {
+        "method": method_name,
+        "clean_accuracy": result.get("accuracy"),
+        "loss": result.get("loss"),
+        "avg_exit_depth": result.get("avg_depth"),
+        "compute_saved_percent": result.get("compute_saved"),
+        "exit_percentages": exit_percentages,
+        "exit_counts": result.get("exit_counts", []),
+        "inference_time_ms_per_sample": result.get("inference_time_ms_per_sample"),
+        "avg_inference_flops_gflops": _avg_inference_flops_from_exit_distribution(
+            exit_percentages,
+            args.exit_flops_gflops,
+        ),
+        "training_flops_per_client_round_tflops": (
+            args.training_flops_per_client_round_tflops
+            if args.training_flops_per_client_round_tflops > 0
+            else None
+        ),
+        "energy": args.energy_note,
+        "fgsm_accuracy": {},
+        "pgd_accuracy": {},
+    }
+
+    attack_results = attack_results or {}
+    for eps, methods in attack_results.get("fgsm", {}).items():
+        if method_name in methods and isinstance(methods[method_name], dict):
+            row["fgsm_accuracy"][eps] = methods[method_name].get("accuracy")
+    for eps, methods in attack_results.get("pgd", {}).items():
+        if method_name in methods and isinstance(methods[method_name], dict):
+            row["pgd_accuracy"][eps] = methods[method_name].get("accuracy")
+
+    return row
+
+
+def build_final_summary_table(args, depth, final_acc, final_loss, adaptive_results):
+    """Build a paper-ready comparison table directly inside the JSON output.
+
+    The full-depth baseline is preferably measured with
+    server.evaluate_full_depth_baseline(test_loader), so that it also contains
+    inference time. If that measured result is missing, we fall back to the
+    final full-depth accuracy/loss.
+    """
+    full_exit_percentages = [0.0] * depth
+    full_exit_percentages[-1] = 100.0
+
+    measured_full_depth = adaptive_results.get("full_depth_baseline")
+    if measured_full_depth:
+        full_depth_result = measured_full_depth
+    else:
+        full_depth_result = {
+            "accuracy": final_acc,
+            "loss": final_loss,
+            "avg_depth": float(depth),
+            "compute_saved": 0.0,
+            "exit_counts": [],
+            "exit_percentages": full_exit_percentages,
+            "inference_time_ms_per_sample": None,
+        }
+
+    attack_results = {
+        "fgsm": adaptive_results.get("fgsm", {}),
+        "pgd": adaptive_results.get("pgd", {}),
+    }
+
+    table = [
+        _method_summary_row("full_depth_baseline", full_depth_result, args, attack_results),
+        _method_summary_row("fixed_threshold", adaptive_results.get("fixed_threshold"), args, attack_results),
+        _method_summary_row("global_resource_aware", adaptive_results.get("global_resource_aware"), args, attack_results),
+        _method_summary_row("client_specific", adaptive_results.get("client_specific"), args, attack_results),
+        _method_summary_row("robustness_aware", adaptive_results.get("robustness_aware"), args, attack_results),
+    ]
+
+    return {
+        "columns": [
+            "method",
+            "clean_accuracy",
+            "fgsm_accuracy",
+            "pgd_accuracy",
+            "avg_exit_depth",
+            "compute_saved_percent",
+            "exit_percentages",
+            "avg_inference_flops_gflops",
+            "training_flops_per_client_round_tflops",
+            "inference_time_ms_per_sample",
+            "energy",
+        ],
+        "rows": table,
     }
 
 
@@ -1266,10 +1392,17 @@ def main():
     print(f"  Final Worst Client Accuracy (@assigned exits): {final_client_summary['worst_accuracy']:.2f}%")
     print(f"  Best Accuracy Achieved: {best_accuracy:.2f}%")
 
-    print("\n  EARLY EXIT INFERENCE COMPARISON")
+    print("\n  FULL-DEPTH BASELINE EVALUATION")
     print("-" * 50)
 
     adaptive_results = {}
+
+    # Baseline row for the supervisor's final comparison table:
+    # Original full-depth ViT without early-exit decision making.
+    adaptive_results["full_depth_baseline"] = server.evaluate_full_depth_baseline(test_loader)
+
+    print("\n  EARLY EXIT INFERENCE COMPARISON")
+    print("-" * 50)
 
     if args.adaptive_eval:
         fixed_loss, fixed_acc, fixed_per_class, fixed_exit_counts = server.evaluate_adaptive(
@@ -1277,7 +1410,8 @@ def main():
             threshold=args.fixed_threshold,
         )
         fixed_total = sum(fixed_exit_counts)
-        adaptive_results["fixed_threshold"] = {
+        fixed_summary = dict(getattr(server, "last_evaluation_result", {}) or {})
+        fixed_summary.update({
             "threshold": args.fixed_threshold,
             "loss": fixed_loss,
             "accuracy": fixed_acc,
@@ -1286,7 +1420,8 @@ def main():
                 100.0 * count / fixed_total if fixed_total > 0 else 0.0
                 for count in fixed_exit_counts
             ],
-        }
+        })
+        adaptive_results["fixed_threshold"] = fixed_summary
 
         adaptive_results["global_resource_aware"] = server.evaluate_resource_aware_adaptive(
             test_loader,
@@ -1495,6 +1630,14 @@ def main():
         "per_exit": {str(k): v for k, v in final_per_exit.items()},
         "client_metrics": {str(k): v for k, v in final_client_metrics.items()},
         "adaptive_evaluation": adaptive_results,
+        "full_depth_baseline": adaptive_results.get("full_depth_baseline"),
+        "summary_table": build_final_summary_table(
+            args=args,
+            depth=depth,
+            final_acc=final_acc,
+            final_loss=final_loss,
+            adaptive_results=adaptive_results,
+        ),
     }
 
     if args.save_results:
@@ -1506,6 +1649,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
 

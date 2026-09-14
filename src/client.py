@@ -1,464 +1,596 @@
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import torch.optim as optim
-from torch.utils.data import DataLoader, Subset
+import torchvision.transforms as transforms
+import torchvision.datasets as datasets
 import numpy as np
-import math
-from models.vit import get_vit_cifar, EarlyExitLoss, DEPTH
+import os
+from torch.utils.data import Dataset
+from PIL import Image
+
+CLIENT_TIERS = (
+    ("easy", 2, 0.35),
+    ("medium", 5, 0.8),
+    ("hard", 10, 1.2),
+)
+
+DATASET_CONFIGS = {
+    'cifar10': {
+        'num_classes': 10,
+        'img_size': 32,
+        'channels': 3,
+        'mean': (0.4914, 0.4822, 0.4465),
+        'std': (0.2470, 0.2435, 0.2616),
+        'class_names': ['airplane', 'automobile', 'bird', 'cat', 'deer',
+                        'dog', 'frog', 'horse', 'ship', 'truck'],
+    },
+    'cifar100': {
+        'num_classes': 100,
+        'img_size': 224,  # pretrained ViT expects 224x224 input
+        'channels': 3,
+        'mean': (0.5071, 0.4867, 0.4408),
+        'std': (0.2675, 0.2565, 0.2761),
+        'class_names': None,
+    },
+    'tinyimagenet': {
+        'num_classes': 200,
+        'img_size': 224,
+        'channels': 3,
+        # Tiny ImageNet uses ImageNet-style RGB images; these ImageNet statistics
+        # are appropriate for pretrained ViT backbones.
+        'mean': (0.485, 0.456, 0.406),
+        'std': (0.229, 0.224, 0.225),
+        'class_names': None,
+    },
+    'svhn': {
+        'num_classes': 10,
+        'img_size': 32,
+        'channels': 3,
+        'mean': (0.4377, 0.4438, 0.4728),
+        'std': (0.1980, 0.2010, 0.1970),
+        'class_names': [str(i) for i in range(10)],
+    },
+    'fmnist': {
+        'num_classes': 10,
+        'img_size': 32,
+        'channels': 1,
+        'mean': (0.2860,),
+        'std': (0.3530,),
+        'class_names': ['t-shirt', 'trouser', 'pullover', 'dress', 'coat',
+                        'sandal', 'shirt', 'sneaker', 'bag', 'ankle_boot'],
+    },
+}
+
+CIFAR100_TIERS = (
+    ("easy", 10, 0.35),
+    ("medium", 40, 0.8),
+    ("hard", 100, 1.2),
+)
 
 
-def _rand_bbox(h, w, lam):
-    cut_rat = np.sqrt(max(0.0, min(1.0, 1.0 - lam)))
-    cut_w = max(1, int(w * cut_rat))
-    cut_h = max(1, int(h * cut_rat))
-    cx = np.random.randint(w)
-    cy = np.random.randint(h)
-    bbx1 = int(np.clip(cx - cut_w // 2, 0, w))
-    bby1 = int(np.clip(cy - cut_h // 2, 0, h))
-    bbx2 = int(np.clip(cx + (cut_w - cut_w // 2), 0, w))
-    bby2 = int(np.clip(cy + (cut_h - cut_h // 2), 0, h))
-    return bbx1, bby1, bbx2, bby2
+def get_dataset_config(dataset_name):
+    name = dataset_name.lower()
+    if name not in DATASET_CONFIGS:
+        raise ValueError(f"Unknown dataset '{dataset_name}'. Choose from: {list(DATASET_CONFIGS.keys())}")
+    return DATASET_CONFIGS[name]
 
 
-def _apply_cutmix(images, labels, alpha, num_classes, device):
-    lam = float(np.random.beta(alpha, alpha))
-    _, _, h, w = images.shape
-    idx = torch.randperm(images.size(0), device=device)
-    bbx1, bby1, bbx2, bby2 = _rand_bbox(h, w, lam)
-    mixed = images.clone()
-    mixed[:, :, bbx1:bbx2, bby1:bby2] = images[idx, :, bbx1:bbx2, bby1:bby2]
-    lam_box = 1.0 - (bbx2 - bbx1) * (bby2 - bby1) / (h * w)
-    lam_box = float(np.clip(lam_box, 0.0, 1.0))
-    y_a, y_b = labels, labels[idx]
-    soft = lam_box * F.one_hot(y_a, num_classes).float() + (1.0 - lam_box) * F.one_hot(y_b, num_classes).float()
-    return mixed, soft, lam_box, y_a, y_b
+def _build_augmentation(dataset_name, use_augmentation, use_randaugment):
+    cfg = get_dataset_config(dataset_name)
+    mean = cfg['mean']
+    std = cfg['std']
+    channels = cfg['channels']
+    img_size = cfg['img_size']
 
+    base = []
 
-class Client:
-    def __init__(
-        self,
-        client_id,
-        dataset,
-        indices,
-        device='cpu',
-        partition_profile=None,
-        num_classes=10,
-        requirements=None,
-        vit_config=None,
-    ):
-        self.client_id = client_id
-        self.dataset = Subset(dataset, indices)
-        self.device = device
-        self.num_samples = len(indices)
-        self.indices = indices
-        self.partition_profile = partition_profile or {}
-        self.num_classes = num_classes
+    if channels == 1:
+        base.append(transforms.Resize((img_size, img_size)))
+        base.append(transforms.Grayscale(num_output_channels=3))
+    elif img_size != 32:
+        base.append(transforms.Resize((img_size, img_size)))
 
-        self.requirements = requirements or {
-            "target_accuracy": 80.0,
-            "latency_budget_ms": 50.0,
-            "hardware_score": 0.5,
-            "throughput_priority": 0.5,
-            "task_num_classes": num_classes,
-        }
-
-        self.vit_config = dict(vit_config) if vit_config else {}
-        self.model_depth = int(self.vit_config.get("depth", DEPTH))
-        self.assigned_exit = self.model_depth
-        self.complexity_score = 0.0
-        self.complexity_breakdown = {}
-
-        self.train_loss_history = []
-        self.train_acc_history = []
-
-    def set_assignment(self, assigned_exit, complexity_score=0.0, complexity_breakdown=None):
-        self.assigned_exit = int(assigned_exit)
-        self.complexity_score = float(complexity_score)
-        self.complexity_breakdown = complexity_breakdown or {}
-
-    def get_requirement_profile(self):
-        return {
-            "target_accuracy": self.requirements.get("target_accuracy", 80.0),
-            "latency_budget_ms": self.requirements.get("latency_budget_ms", 50.0),
-            "hardware_score": self.requirements.get("hardware_score", 0.5),
-            "throughput_priority": self.requirements.get("throughput_priority", 0.5),
-            "task_num_classes": self.requirements.get("task_num_classes", self.num_classes),
-        }
-
-    def find_min_exit_for_requirements(
-        self,
-        global_weights,
-        target_accuracy=None,
-        latency_budget_ms=None,
-        exit_latency_ms=None,
-        batch_size=64,
-    ):
-        """Shallowest exit k such that per-exit local accuracy and (simulated) latency
-        meet the client's explicit requirements; hardware caps max k; throughput tightens
-        latency budget. Exit choice is *not* derived from label-entropy ranking (see
-        complexity mode in main.py). ``task_num_classes`` in requirements is metadata
-        for the deployment story (e.g. binary vs fine-grained task), not the CIFAR label count.
-        """
-        requirements = self.get_requirement_profile()
-
-        target_accuracy = (
-            target_accuracy
-            if target_accuracy is not None
-            else requirements["target_accuracy"]
-        )
-
-        base_latency_budget_ms = (
-            latency_budget_ms
-            if latency_budget_ms is not None
-            else requirements["latency_budget_ms"]
-        )
-
-        hw = float(np.clip(requirements.get("hardware_score", 0.5), 0.0, 1.0))
-        tp = float(np.clip(requirements.get("throughput_priority", 0.5), 0.0, 1.0))
-
-        # Deepest exit index this client is assumed to afford (proof-of-concept cap).
-        d = self.model_depth
-        max_exit_hw = max(1, min(d, int(round(hw * d))))
-
-        # Higher throughput_priority → stricter effective latency budget (prefer shallower exits).
-        effective_latency_budget_ms = float(base_latency_budget_ms) * (1.0 - 0.4 * tp)
-
-        if exit_latency_ms is None:
-            # Simulated per-exit cost; replace with measured timings for a deployment study.
-            exit_latency_ms = {i: float(i * 10.0) for i in range(1, d + 1)}
-
-        exit_profile = self.evaluate_exit_profile(
-            global_weights,
-            batch_size=batch_size,
-        )
-
-        feasible_exits = []
-        allowed_range = range(1, max_exit_hw + 1)
-
-        for exit_idx in allowed_range:
-            acc = exit_profile.get(exit_idx, 0.0)
-            latency = exit_latency_ms.get(exit_idx, float("inf"))
-
-            if acc >= target_accuracy and latency <= effective_latency_budget_ms:
-                feasible_exits.append(exit_idx)
-
-        if feasible_exits:
-            selected_exit = min(feasible_exits)
+    if use_augmentation:
+        if img_size == 224:
+            base.append(transforms.RandomResizedCrop(224, scale=(0.7, 1.0)))
         else:
-            selected_exit = max(
-                allowed_range,
-                key=lambda e: (
-                    exit_profile.get(e, 0.0)
-                    - max(0.0, exit_latency_ms.get(e, 0.0) - effective_latency_budget_ms)
-                ),
+            base.append(transforms.RandomCrop(32, padding=4))
+
+        base.append(transforms.RandomHorizontalFlip())
+
+        if use_randaugment:
+            base.append(transforms.RandAugment(num_ops=2, magnitude=9))
+
+        base.append(transforms.ToTensor())
+
+        if channels == 1:
+            base.append(transforms.Normalize((mean[0],) * 3, (std[0],) * 3))
+        else:
+            base.append(transforms.Normalize(mean, std))
+
+        base.append(transforms.RandomErasing(p=0.25, scale=(0.02, 0.20)))
+    else:
+        base.append(transforms.ToTensor())
+
+        if channels == 1:
+            base.append(transforms.Normalize((mean[0],) * 3, (std[0],) * 3))
+        else:
+            base.append(transforms.Normalize(mean, std))
+
+    return transforms.Compose(base)
+
+
+def _build_test_transform(dataset_name):
+    cfg = get_dataset_config(dataset_name)
+    mean = cfg['mean']
+    std = cfg['std']
+    channels = cfg['channels']
+    img_size = cfg['img_size']
+
+    base = []
+
+    if channels == 1:
+        base.append(transforms.Resize((img_size, img_size)))
+        base.append(transforms.Grayscale(num_output_channels=3))
+    elif img_size != 32:
+        base.append(transforms.Resize((img_size, img_size)))
+
+    base.append(transforms.ToTensor())
+
+    if channels == 1:
+        base.append(transforms.Normalize((mean[0],) * 3, (std[0],) * 3))
+    else:
+        base.append(transforms.Normalize(mean, std))
+
+    return transforms.Compose(base)
+
+
+class TinyImageNetValDataset(Dataset):
+    """
+    Tiny ImageNet validation loader.
+
+    Supports the original Tiny ImageNet validation format:
+      val/
+        images/*.JPEG
+        val_annotations.txt
+
+    The class_to_idx mapping is taken from the training ImageFolder so the
+    validation labels are aligned with the training labels.
+    """
+    def __init__(self, val_root, class_to_idx, transform=None):
+        self.val_root = val_root
+        self.images_root = os.path.join(val_root, "images")
+        self.annotation_file = os.path.join(val_root, "val_annotations.txt")
+        self.class_to_idx = dict(class_to_idx)
+        self.transform = transform
+        self.samples = []
+
+        if not os.path.exists(self.annotation_file):
+            raise FileNotFoundError(
+                f"Tiny ImageNet validation annotations not found: {self.annotation_file}"
+            )
+        if not os.path.isdir(self.images_root):
+            raise FileNotFoundError(
+                f"Tiny ImageNet validation images folder not found: {self.images_root}"
             )
 
-        return selected_exit, {
-            "exit_accuracy_profile": exit_profile,
-            "target_accuracy": target_accuracy,
-            "latency_budget_ms": base_latency_budget_ms,
-            "effective_latency_budget_ms": effective_latency_budget_ms,
-            "exit_latency_ms": exit_latency_ms,
-            "hardware_score": hw,
-            "throughput_priority": tp,
-            "max_exit_hardware": max_exit_hw,
-            "selected_exit": selected_exit,
-            "task_num_classes": int(requirements.get("task_num_classes", self.num_classes)),
-        }
+        with open(self.annotation_file, "r") as f:
+            for line in f:
+                parts = line.strip().split("\t")
+                if len(parts) < 2:
+                    continue
+                filename, wnid = parts[0], parts[1]
+                if wnid not in self.class_to_idx:
+                    continue
+                path = os.path.join(self.images_root, filename)
+                if os.path.exists(path):
+                    self.samples.append((path, self.class_to_idx[wnid]))
 
-    def get_assigned_exit_idx(self):
-        return max(0, self.assigned_exit - 1)
-        
-    def _vit_kwargs(self, drop_path_rate, attn_drop_rate):
-        kw = {
-            "num_classes": self.num_classes,
-            "drop_path_rate": drop_path_rate,
-            "attn_drop_rate": attn_drop_rate,
-        }
-        kw.update(self.vit_config)
-        return kw
+        self.targets = [label for _, label in self.samples]
 
-    def _make_model(self, drop_path_rate, attn_drop_rate):
-        return get_vit_cifar(**self._vit_kwargs(drop_path_rate, attn_drop_rate)).to(self.device)
+        if not self.samples:
+            raise RuntimeError(
+                "No Tiny ImageNet validation samples were found. Check the folder structure."
+            )
 
-    def train(
-        self,
-        global_weights,
-        epochs=1,
-        batch_size=32,
-        lr=0.01,
-        momentum=0.9,
-        weight_decay=5e-4,
-        mixup_alpha=0.0,
-        cutmix_alpha=0.0,
-        cutmix_prob=0.5,
-        warmup_epochs=0,
-        drop_path_rate=0.0,
-        mu=0.0,
-        distill_weight=0.0,
-        distill_temp=3.0,
-        lr_schedule="cosine",
-        attn_drop_rate=0.0,
-        train_max_exit_idx=None,
-    ):
-        """train_max_exit_idx: if set, 0-based last exit to train (full model = depth-1), overriding assigned_exit."""
-        model = self._make_model(drop_path_rate, attn_drop_rate).train()
-        model.load_state_dict(global_weights)
-        md = model.depth
-        if train_max_exit_idx is not None:
-            max_exit = max(0, min(int(train_max_exit_idx), md - 1))
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        path, target = self.samples[index]
+        img = Image.open(path).convert("RGB")
+        if self.transform is not None:
+            img = self.transform(img)
+        return img, target
+
+
+def _resolve_tinyimagenet_root(root):
+    """
+    Accept either:
+      --data_root ./data
+    with ./data/tiny-imagenet-200 present, or:
+      --data_root ./data/tiny-imagenet-200
+    """
+    candidate = os.path.join(root, "tiny-imagenet-200")
+    if os.path.isdir(candidate):
+        return candidate
+    return root
+
+
+def load_data(root='C:/Users/sahar/fl_runs/data', use_augmentation=True, dataset_name='cifar10', use_randaugment=False):
+    if not os.path.exists(root):
+        os.makedirs(root)
+
+    train_transform = _build_augmentation(dataset_name, use_augmentation, use_randaugment)
+    test_transform = _build_test_transform(dataset_name)
+
+    name = dataset_name.lower()
+    if name == 'cifar10':
+        trainset = datasets.CIFAR10(root=root, train=True, download=True, transform=train_transform)
+        testset = datasets.CIFAR10(root=root, train=False, download=True, transform=test_transform)
+    elif name == 'cifar100':
+        trainset = datasets.CIFAR100(root=root, train=True, download=True, transform=train_transform)
+        testset = datasets.CIFAR100(root=root, train=False, download=True, transform=test_transform)
+    elif name == 'svhn':
+        trainset = datasets.SVHN(root=root, split='train', download=True, transform=train_transform)
+        testset = datasets.SVHN(root=root, split='test', download=True, transform=test_transform)
+        trainset.targets = trainset.labels.tolist()
+    elif name == 'fmnist':
+        trainset = datasets.FashionMNIST(root=root, train=True, download=True, transform=train_transform)
+        testset = datasets.FashionMNIST(root=root, train=False, download=True, transform=test_transform)
+        trainset.targets = trainset.targets.tolist()
+        testset.targets = testset.targets.tolist()
+    elif name == 'tinyimagenet':
+        tiny_root = _resolve_tinyimagenet_root(root)
+        train_dir = os.path.join(tiny_root, "train")
+        val_dir = os.path.join(tiny_root, "val")
+
+        if not os.path.isdir(train_dir):
+            raise FileNotFoundError(
+                "Tiny ImageNet train folder not found. Expected either "
+                f"{os.path.join(root, 'tiny-imagenet-200', 'train')} or {train_dir}."
+            )
+
+        trainset = datasets.ImageFolder(train_dir, transform=train_transform)
+        trainset.targets = [label for _, label in trainset.samples]
+
+        # Support both the original val/images + val_annotations.txt structure and
+        # a pre-converted ImageFolder-style val/class_x/*.JPEG structure.
+        val_images = os.path.join(val_dir, "images")
+        val_annotations = os.path.join(val_dir, "val_annotations.txt")
+        if os.path.isdir(val_images) and os.path.exists(val_annotations):
+            testset = TinyImageNetValDataset(
+                val_dir,
+                class_to_idx=trainset.class_to_idx,
+                transform=test_transform,
+            )
+        elif os.path.isdir(val_dir):
+            testset = datasets.ImageFolder(val_dir, transform=test_transform)
+            testset.targets = [label for _, label in testset.samples]
         else:
-            max_exit = self.get_assigned_exit_idx()
+            raise FileNotFoundError(
+                f"Tiny ImageNet validation folder not found: {val_dir}"
+            )
+    else:
+        raise ValueError(f"Unknown dataset '{dataset_name}'")
 
-        trainable_params = list(model.trainable_parameters(max_exit))
-        optimizer = optim.AdamW(trainable_params, lr=lr, weight_decay=weight_decay)
-
-        trainloader = DataLoader(self.dataset, batch_size=batch_size, shuffle=True)
-        total_steps = epochs * len(trainloader)
-        step = 0
-
-        criterion = EarlyExitLoss(
-            depth=md,
-            distill_weight=distill_weight,
-            distill_temp=distill_temp,
-        ).to(self.device)
-
-        global_params = None
-        if mu > 0:
-            global_params = {name: p.clone().detach() for name, p in model.named_parameters()
-                            if p.requires_grad}
-
-        epoch_loss = []
-        epoch_acc = []
-        use_mixup = mixup_alpha > 0
-        use_cutmix = cutmix_alpha > 0
-
-        for epoch in range(epochs):
-            batch_loss = []
-            correct = 0
-            total = 0
-
-            for images, labels in trainloader:
-                images, labels = images.to(self.device), labels.to(self.device)
-
-                current_lr = self._get_lr(lr, step, total_steps, warmup_epochs * len(trainloader),
-                                          lr_schedule)
-                for g in optimizer.param_groups:
-                    g['lr'] = current_lr
-                step += 1
-
-                do_cutmix = False
-                if use_cutmix and use_mixup:
-                    do_cutmix = torch.rand(1).item() < cutmix_prob
-                elif use_cutmix:
-                    do_cutmix = True
-
-                lam_m = None
-                y1 = y2 = None
-                if do_cutmix and use_cutmix:
-                    mixed_x, soft_labels, lam_box, y1, y2 = _apply_cutmix(
-                        images, labels, cutmix_alpha, self.num_classes, images.device
-                    )
-                    lam_m = lam_box
-                    optimizer.zero_grad()
-                    outputs = model.forward_until_exit(mixed_x, max_exit=max_exit)
-                    loss = criterion(outputs, soft_labels, max_exit=max_exit)
-                elif use_mixup:
-                    lam_m = float(np.random.beta(mixup_alpha, mixup_alpha))
-                    idx = torch.randperm(images.size(0), device=images.device)
-                    mixed_x = lam_m * images + (1 - lam_m) * images[idx]
-                    y1, y2 = labels, labels[idx]
-                    soft_labels = lam_m * F.one_hot(y1, self.num_classes).float() + (
-                        1 - lam_m
-                    ) * F.one_hot(y2, self.num_classes).float()
-                    optimizer.zero_grad()
-                    outputs = model.forward_until_exit(mixed_x, max_exit=max_exit)
-                    loss = criterion(outputs, soft_labels, max_exit=max_exit)
-                else:
-                    optimizer.zero_grad()
-                    outputs = model.forward_until_exit(images, max_exit=max_exit)
-                    loss = criterion(outputs, labels, max_exit=max_exit)
-
-                if mu > 0 and global_params is not None:
-                    prox = 0.0
-                    for name, param in model.named_parameters():
-                        if param.requires_grad and name in global_params:
-                            prox += ((param - global_params[name]) ** 2).sum()
-                    loss = loss + (mu / 2.0) * prox
-
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
-                optimizer.step()
-
-                batch_loss.append(loss.item())
-                _, predicted = outputs[-1].max(1)
-                total += labels.size(0)
-                if do_cutmix and use_cutmix and lam_m is not None and y1 is not None:
-                    correct += (
-                        lam_m * (predicted == y1).float() + (1.0 - lam_m) * (predicted == y2).float()
-                    ).sum().item()
-                elif use_mixup and lam_m is not None and y1 is not None:
-                    correct += (
-                        lam_m * (predicted == y1).float() + (1 - lam_m) * (predicted == y2).float()
-                    ).sum().item()
-                else:
-                    correct += predicted.eq(labels).sum().item()
-
-            epoch_loss.append(sum(batch_loss) / len(batch_loss))
-            epoch_acc.append(100.0 * correct / total)
-
-        avg_loss = sum(epoch_loss) / len(epoch_loss)
-        avg_acc = sum(epoch_acc) / len(epoch_acc)
-        
-        self.train_loss_history.append(avg_loss)
-        self.train_acc_history.append(avg_acc)
-
-        return {
-            'client_id': self.client_id,
-            'weights': model.active_state_dict(max_exit),
-            'covered_keys': model.covered_parameter_names(max_exit),
-            'num_samples': self.num_samples,
-            'assigned_exit': self.assigned_exit
-        }, avg_loss, avg_acc
-
-    @staticmethod
-    def _get_lr(base_lr, step, total_steps, warmup_steps, schedule):
-        if step < warmup_steps and warmup_steps > 0:
-            return base_lr * (step + 1) / warmup_steps
-        if schedule == 'cosine':
-            progress = (step - warmup_steps) / max(total_steps - warmup_steps, 1)
-            return base_lr * 0.5 * (1 + math.cos(math.pi * progress))
-        return base_lr
+    return trainset, testset
 
 
-    def get_dataloader(self, batch_size=128, shuffle=False):
-        """Return a dataloader over this client's local dataset.
+def _assign_client_tier(client_id, num_classes=10):
+    tiers = CIFAR100_TIERS if num_classes > 10 else CLIENT_TIERS
+    return tiers[client_id % len(tiers)]
 
-        This is used by the client-specific adaptive threshold evaluator.
-        """
-        return DataLoader(self.dataset, batch_size=batch_size, shuffle=shuffle)
 
-    def evaluate(self, global_weights, batch_size=64, exit_override=None):
-        model = self._make_model(0.0, 0.0)
-        model.load_state_dict(global_weights)
-        model.eval()
-        md = model.depth
-        max_exit = max(0, min((exit_override or self.assigned_exit) - 1, md - 1))
-        
-        criterion = nn.CrossEntropyLoss()
-        dataloader = DataLoader(self.dataset, batch_size=batch_size, shuffle=False)
-        
-        total_loss = 0.0
-        correct = 0
-        total = 0
-        
-        with torch.no_grad():
-            for images, labels in dataloader:
-                images, labels = images.to(self.device), labels.to(self.device)
-                
-                outputs = model.forward_until_exit(images, max_exit=max_exit)
-                final_logits = outputs[-1]
-                
-                loss = criterion(final_logits, labels)
-                
-                total_loss += loss.item() * labels.size(0)
-                _, predicted = final_logits.max(1)
-                total += labels.size(0)
-                correct += predicted.eq(labels).sum().item()
-        
-        accuracy = 100.0 * correct / total if total > 0 else 0
-        avg_loss = total_loss / total if total > 0 else 0
-        
-        return avg_loss, accuracy
+def _build_tiered_preferences(num_clients, num_classes, rng):
+    preferences = np.zeros((num_clients, num_classes), dtype=np.float64)
+    metadata = {}
 
-    def evaluate_exit_profile(self, global_weights, batch_size=64, max_exit_idx=None):
-        """Profile accuracy at each early exit. Default: all exits (needed for requirement-based assignment)."""
-        model = self._make_model(0.0, 0.0)
-        model.load_state_dict(global_weights)
-        model.eval()
-        md = model.depth
-        if max_exit_idx is None:
-            max_exit = md - 1
+    for client_id in range(num_clients):
+        tier_name, active_class_count, alpha = _assign_client_tier(client_id, num_classes)
+        active_class_count = min(active_class_count, num_classes)
+        active_classes = rng.choice(num_classes, size=active_class_count, replace=False)
+        tier_weights = rng.dirichlet(np.full(active_class_count, alpha))
+        preferences[client_id, active_classes] = tier_weights
+        metadata[client_id] = {
+            'tier': tier_name,
+            'preferred_classes': active_classes.tolist(),
+            'tier_alpha': alpha,
+        }
+
+    return preferences, metadata
+
+
+def _estimate_sample_difficulty(dataset, _num_classes=10):
+    difficulties = []
+
+    for idx in range(len(dataset)):
+        img, _ = dataset[idx]
+
+        if hasattr(img, "detach"):
+            arr = img.detach().cpu().numpy().astype(np.float32)
+        elif hasattr(img, "numpy"):
+            arr = img.numpy().astype(np.float32)
         else:
-            max_exit = max(0, min(int(max_exit_idx), md - 1))
-        dataloader = DataLoader(self.dataset, batch_size=batch_size, shuffle=False)
+            arr = np.asarray(img, dtype=np.float32)
+            if arr.max() > 1.5:
+                arr = arr / 255.0
 
-        correct = [0] * (max_exit + 1)
-        total = 0
+        score = float(np.std(arr))
+        difficulties.append((idx, score))
 
-        with torch.no_grad():
-            for images, labels in dataloader:
-                images, labels = images.to(self.device), labels.to(self.device)
-                outputs = model.forward_until_exit(images, max_exit=max_exit)
-                total += labels.size(0)
-                for exit_idx, logits in enumerate(outputs):
-                    _, predicted = logits.max(1)
-                    correct[exit_idx] += predicted.eq(labels).sum().item()
+    difficulties.sort(key=lambda x: x[1])
 
-        if total == 0:
-            return {}
+    n = len(difficulties)
+    easy = [idx for idx, _ in difficulties[: n // 3]]
+    medium = [idx for idx, _ in difficulties[n // 3: 2 * n // 3]]
+    hard = [idx for idx, _ in difficulties[2 * n // 3:]]
 
-        return {
-            exit_idx + 1: 100.0 * hits / total
-            for exit_idx, hits in enumerate(correct)
+    return {
+        "easy": easy,
+        "medium": medium,
+        "hard": hard,
+    }
+
+
+def _partition_random_difficulty(dataset, num_clients, seed=42, num_classes=10, random_ratio=0.4):
+    rng = np.random.default_rng(seed)
+    num_items = len(dataset)
+    random_order = np.arange(num_items, dtype=np.int64)
+    rng.shuffle(random_order)
+    rp = 0
+
+    buckets = _estimate_sample_difficulty(dataset, num_classes=num_classes)
+    for key in buckets:
+        buckets[key] = np.array(buckets[key], dtype=np.int64)
+        rng.shuffle(buckets[key])
+
+    client_dict = {i: [] for i in range(num_clients)}
+    metadata = {}
+
+    samples_per_client = num_items // num_clients
+    random_ratio = float(np.clip(random_ratio, 0.0, 1.0))
+    random_count = int(samples_per_client * random_ratio)
+    difficulty_count = samples_per_client - random_count
+
+    bucket_cursors = {"easy": 0, "medium": 0, "hard": 0}
+    tier_cycle = ["easy", "medium", "hard"]
+    globally_assigned = set()
+
+    def take_from_random_pool(selected, quota):
+        nonlocal rp
+        while len(selected) < quota and rp < len(random_order):
+            idx = int(random_order[rp])
+            rp += 1
+            if idx not in globally_assigned:
+                selected.append(idx)
+                globally_assigned.add(idx)
+
+    def take_from_bucket(selected, tier_name, quota):
+        bucket = buckets[tier_name]
+        cur = bucket_cursors[tier_name]
+        while len(selected) < quota and cur < len(bucket):
+            idx = int(bucket[cur])
+            cur += 1
+            if idx not in globally_assigned:
+                selected.append(idx)
+                globally_assigned.add(idx)
+        bucket_cursors[tier_name] = cur
+
+    for client_id in range(num_clients):
+        tier = tier_cycle[client_id % len(tier_cycle)]
+        selected = []
+        quota_random = random_count
+        quota_total = random_count + difficulty_count
+
+        take_from_random_pool(selected, quota_random)
+        take_from_bucket(selected, tier, quota_total)
+        take_from_random_pool(selected, quota_total)
+
+        client_dict[client_id] = selected
+        metadata[client_id] = {
+            "tier": f"random+{tier}",
+            "difficulty_bucket": tier,
+            "random_ratio": random_ratio,
+            "difficulty_ratio": 1.0 - random_ratio,
         }
 
-    def compute_complexity_profile(self, global_weights, probe_exit=2, batch_size=64):
-        label_dist = self.get_class_distribution(self.dataset.dataset)
-        counts = np.array(list(label_dist.values()), dtype=np.float64)
-        probs = counts / counts.sum() if counts.sum() > 0 else np.array([1.0])
-        entropy = float(-(probs * np.log(probs + 1e-12)).sum())
-        max_entropy = np.log(self.num_classes)
-        normalized_entropy = float(entropy / max_entropy) if max_entropy > 0 else 0.0
-        imbalance = float(1.0 - probs.min() / (probs.max() + 1e-12)) if len(probs) > 0 else 0.0
+    leftovers = [idx for idx in range(num_items) if idx not in globally_assigned]
+    rng.shuffle(leftovers)
+    for i, idx in enumerate(leftovers):
+        client_dict[i % num_clients].append(idx)
 
-        model = self._make_model(0.0, 0.0)
-        model.load_state_dict(global_weights)
-        model.eval()
-        md = model.depth
+    return client_dict, metadata
 
-        dataloader = DataLoader(self.dataset, batch_size=batch_size, shuffle=False)
-        probe_exit = max(1, min(probe_exit, md))
 
-        confidence_sum = 0.0
-        confidence_count = 0
-        with torch.no_grad():
-            for images, _ in dataloader:
-                images = images.to(self.device)
-                outputs = model.forward_until_exit(images, max_exit=probe_exit - 1)
-                for logits in outputs:
-                    probs_tensor = F.softmax(logits, dim=-1)
-                    confidence_sum += probs_tensor.max(dim=-1).values.sum().item()
-                    confidence_count += probs_tensor.size(0)
 
-        mean_confidence = confidence_sum / confidence_count if confidence_count > 0 else 0.0
-        score = 0.65 * normalized_entropy + 0.35 * (1.0 - mean_confidence)
+def _partition_dirichlet(dataset, num_clients, seed=42, num_classes=10, alpha=0.5, min_size=10):
+    """
+    Label-skew non-IID partition using a Dirichlet distribution.
 
-        return {
-            'label_entropy': normalized_entropy,
-            'class_imbalance': imbalance,
-            'mean_shallow_confidence': mean_confidence,
-            'complexity_score': score,
-            'num_samples': self.num_samples,
-            'partition_tier': self.partition_profile.get('tier', 'unknown')
+    Smaller alpha => stronger non-IID / more label imbalance.
+    Larger alpha  => closer to IID.
+
+    The function retries until every client receives at least `min_size`
+    samples, avoiding empty-client failures during training.
+    """
+    rng = np.random.default_rng(seed)
+    targets = np.array(dataset.targets)
+    alpha = float(alpha)
+
+    if alpha <= 0:
+        raise ValueError(f"dirichlet_alpha must be > 0, got {alpha}")
+
+    min_size = 0
+    client_indices = [[] for _ in range(num_clients)]
+    retries = 0
+    max_retries = 100
+
+    while min_size < 10 and retries < max_retries:
+        client_indices = [[] for _ in range(num_clients)]
+
+        for class_id in range(num_classes):
+            class_pool = np.where(targets == class_id)[0]
+            rng.shuffle(class_pool)
+
+            proportions = rng.dirichlet(np.repeat(alpha, num_clients))
+
+            # Avoid assigning too many samples to already very large clients.
+            client_sizes = np.array([len(x) for x in client_indices], dtype=np.float64)
+            if client_sizes.sum() > 0:
+                mask = client_sizes < (len(targets) / num_clients * 1.5)
+                if mask.any():
+                    proportions = proportions * mask
+
+            if proportions.sum() == 0:
+                proportions = np.repeat(1.0 / num_clients, num_clients)
+            else:
+                proportions = proportions / proportions.sum()
+
+            split_points = (np.cumsum(proportions)[:-1] * len(class_pool)).astype(int)
+            class_splits = np.split(class_pool, split_points)
+
+            for client_id, split in enumerate(class_splits):
+                client_indices[client_id].extend(split.tolist())
+
+        min_size = min(len(x) for x in client_indices)
+        retries += 1
+
+    client_dict = {}
+    metadata = {}
+
+    for client_id in range(num_clients):
+        indices = np.array(client_indices[client_id], dtype=np.int64)
+        rng.shuffle(indices)
+        client_dict[client_id] = indices.tolist()
+        metadata[client_id] = {
+            "tier": f"dirichlet_alpha_{alpha}",
+            "partition_strategy": "dirichlet",
+            "dirichlet_alpha": alpha,
         }
 
-    def get_class_distribution(self, full_dataset):
-        import numpy as np
-        targets = np.array(full_dataset.targets)
-        client_targets = targets[self.indices]
-        unique, counts = np.unique(client_targets, return_counts=True)
-        return dict(zip(unique.tolist(), counts.tolist()))
+    return client_dict, metadata
 
-    def get_stats(self):
-        return {
-            'client_id': self.client_id,
-            'num_samples': self.num_samples,
-            'assigned_exit': self.assigned_exit,
-            'complexity_score': self.complexity_score,
-            'train_loss_history': self.train_loss_history,
-            'train_acc_history': self.train_acc_history,
-            'partition_profile': self.partition_profile,
-            'complexity_breakdown': self.complexity_breakdown
-        }
+
+def partition_data(
+    dataset,
+    num_clients,
+    iid=True,
+    seed=42,
+    return_metadata=False,
+    num_classes=10,
+    strategy="random",
+    random_ratio=0.4,
+    dirichlet_alpha=0.5,
+):
+    np.random.seed(seed)
+    rng = np.random.default_rng(seed)
+    num_items = len(dataset)
+    indices = np.arange(num_items)
+
+    client_dict = {}
+    metadata = {}
+
+    if not iid and strategy == "random":
+        strategy = "tiered"
+
+    if strategy == "random":
+        rng.shuffle(indices)
+        client_chunks = np.array_split(indices, num_clients)
+        for i, chunk in enumerate(client_chunks):
+            client_dict[i] = chunk.tolist()
+            metadata[i] = {
+                "tier": "random",
+                "preferred_classes": list(range(num_classes)),
+                "partition_strategy": "random",
+            }
+
+    elif strategy == "dirichlet":
+        client_dict, metadata = _partition_dirichlet(
+            dataset,
+            num_clients,
+            seed=seed,
+            num_classes=num_classes,
+            alpha=dirichlet_alpha,
+        )
+
+    elif strategy == "random_difficulty":
+        client_dict, metadata = _partition_random_difficulty(
+            dataset,
+            num_clients,
+            seed=seed,
+            num_classes=num_classes,
+            random_ratio=random_ratio,
+        )
+        for i in range(num_clients):
+            metadata[i]["partition_strategy"] = "random_difficulty"
+
+    else:
+        targets = np.array(dataset.targets)
+        preferences, metadata = _build_tiered_preferences(num_clients, num_classes, rng)
+
+        class_indices = {c: np.where(targets == c)[0] for c in range(num_classes)}
+        for c in range(num_classes):
+            rng.shuffle(class_indices[c])
+
+        per_client_indices = {client_id: [] for client_id in range(num_clients)}
+
+        for c in range(num_classes):
+            class_pool = class_indices[c]
+            class_preferences = preferences[:, c].copy()
+
+            if class_preferences.sum() == 0:
+                class_preferences[:] = 1.0 / num_clients
+            else:
+                class_preferences /= class_preferences.sum()
+
+            counts = rng.multinomial(len(class_pool), class_preferences)
+            cursor = 0
+
+            for client_id, count in enumerate(counts):
+                if count <= 0:
+                    continue
+                selected = class_pool[cursor: cursor + count]
+                per_client_indices[client_id].extend(selected.tolist())
+                cursor += count
+
+        for client_id in range(num_clients):
+            client_indices = np.array(per_client_indices[client_id], dtype=np.int64)
+            rng.shuffle(client_indices)
+            client_dict[client_id] = client_indices.tolist()
+            metadata[client_id]["partition_strategy"] = "tiered"
+
+    for client_id, client_indices in client_dict.items():
+        metadata.setdefault(client_id, {})
+        metadata[client_id]["num_samples"] = len(client_indices)
+        metadata[client_id]["class_distribution"] = get_class_distribution(dataset, client_indices)
+
+    if return_metadata:
+        return client_dict, metadata
+
+    return client_dict
+
+
+def get_class_distribution(dataset, indices):
+    targets = np.array(dataset.targets)
+    client_targets = targets[indices]
+    unique, counts = np.unique(client_targets, return_counts=True)
+    return dict(zip(unique.tolist(), counts.tolist()))
+
+
+if __name__ == '__main__':
+    for ds_name in ['cifar10', 'cifar100', 'svhn', 'fmnist']:
+        print(f"\nTesting {ds_name} partition...")
+        cfg = get_dataset_config(ds_name)
+        train, test = load_data(dataset_name=ds_name)
+        print(f"  Train: {len(train)} | Test: {len(test)} | Classes: {cfg['num_classes']}")
+        nc = cfg['num_classes']
+        partitions = partition_data(train, 6, iid=True, num_classes=nc, strategy='random')
+        print(f"  random: {len(partitions)} clients, {len(partitions[0])} samples first client")
+        partitions_noniid = partition_data(train, 6, iid=False, num_classes=nc, strategy='random')
+        print(f"  legacy non_iid→tiered: {len(partitions_noniid[0])} samples first client")
+        partitions_dirichlet = partition_data(train, 6, iid=False, num_classes=nc, strategy='dirichlet', dirichlet_alpha=0.5)
+        print(f"  dirichlet alpha=0.5: {len(partitions_dirichlet[0])} samples first client")
+        if ds_name == 'cifar10':
+            prd, md = partition_data(
+                train, 6, iid=True, num_classes=nc, strategy='random_difficulty',
+                random_ratio=0.4, return_metadata=True,
+            )
+            print(f"  random_difficulty client0: n={len(prd[0])} tier={md[0].get('tier')}")
