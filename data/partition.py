@@ -2,6 +2,8 @@ import torchvision.transforms as transforms
 import torchvision.datasets as datasets
 import numpy as np
 import os
+from torch.utils.data import Dataset
+from PIL import Image
 
 CLIENT_TIERS = (
     ("easy", 2, 0.35),
@@ -25,6 +27,16 @@ DATASET_CONFIGS = {
         'channels': 3,
         'mean': (0.5071, 0.4867, 0.4408),
         'std': (0.2675, 0.2565, 0.2761),
+        'class_names': None,
+    },
+    'tinyimagenet': {
+        'num_classes': 200,
+        'img_size': 224,
+        'channels': 3,
+        # Tiny ImageNet uses ImageNet-style RGB images; these ImageNet statistics
+        # are appropriate for pretrained ViT backbones.
+        'mean': (0.485, 0.456, 0.406),
+        'std': (0.229, 0.224, 0.225),
         'class_names': None,
     },
     'svhn': {
@@ -130,6 +142,78 @@ def _build_test_transform(dataset_name):
     return transforms.Compose(base)
 
 
+class TinyImageNetValDataset(Dataset):
+    """
+    Tiny ImageNet validation loader.
+
+    Supports the original Tiny ImageNet validation format:
+      val/
+        images/*.JPEG
+        val_annotations.txt
+
+    The class_to_idx mapping is taken from the training ImageFolder so the
+    validation labels are aligned with the training labels.
+    """
+    def __init__(self, val_root, class_to_idx, transform=None):
+        self.val_root = val_root
+        self.images_root = os.path.join(val_root, "images")
+        self.annotation_file = os.path.join(val_root, "val_annotations.txt")
+        self.class_to_idx = dict(class_to_idx)
+        self.transform = transform
+        self.samples = []
+
+        if not os.path.exists(self.annotation_file):
+            raise FileNotFoundError(
+                f"Tiny ImageNet validation annotations not found: {self.annotation_file}"
+            )
+        if not os.path.isdir(self.images_root):
+            raise FileNotFoundError(
+                f"Tiny ImageNet validation images folder not found: {self.images_root}"
+            )
+
+        with open(self.annotation_file, "r") as f:
+            for line in f:
+                parts = line.strip().split("\t")
+                if len(parts) < 2:
+                    continue
+                filename, wnid = parts[0], parts[1]
+                if wnid not in self.class_to_idx:
+                    continue
+                path = os.path.join(self.images_root, filename)
+                if os.path.exists(path):
+                    self.samples.append((path, self.class_to_idx[wnid]))
+
+        self.targets = [label for _, label in self.samples]
+
+        if not self.samples:
+            raise RuntimeError(
+                "No Tiny ImageNet validation samples were found. Check the folder structure."
+            )
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        path, target = self.samples[index]
+        img = Image.open(path).convert("RGB")
+        if self.transform is not None:
+            img = self.transform(img)
+        return img, target
+
+
+def _resolve_tinyimagenet_root(root):
+    """
+    Accept either:
+      --data_root ./data
+    with ./data/tiny-imagenet-200 present, or:
+      --data_root ./data/tiny-imagenet-200
+    """
+    candidate = os.path.join(root, "tiny-imagenet-200")
+    if os.path.isdir(candidate):
+        return candidate
+    return root
+
+
 def load_data(root='C:/Users/sahar/fl_runs/data', use_augmentation=True, dataset_name='cifar10', use_randaugment=False):
     if not os.path.exists(root):
         os.makedirs(root)
@@ -153,6 +237,37 @@ def load_data(root='C:/Users/sahar/fl_runs/data', use_augmentation=True, dataset
         testset = datasets.FashionMNIST(root=root, train=False, download=True, transform=test_transform)
         trainset.targets = trainset.targets.tolist()
         testset.targets = testset.targets.tolist()
+    elif name == 'tinyimagenet':
+        tiny_root = _resolve_tinyimagenet_root(root)
+        train_dir = os.path.join(tiny_root, "train")
+        val_dir = os.path.join(tiny_root, "val")
+
+        if not os.path.isdir(train_dir):
+            raise FileNotFoundError(
+                "Tiny ImageNet train folder not found. Expected either "
+                f"{os.path.join(root, 'tiny-imagenet-200', 'train')} or {train_dir}."
+            )
+
+        trainset = datasets.ImageFolder(train_dir, transform=train_transform)
+        trainset.targets = [label for _, label in trainset.samples]
+
+        # Support both the original val/images + val_annotations.txt structure and
+        # a pre-converted ImageFolder-style val/class_x/*.JPEG structure.
+        val_images = os.path.join(val_dir, "images")
+        val_annotations = os.path.join(val_dir, "val_annotations.txt")
+        if os.path.isdir(val_images) and os.path.exists(val_annotations):
+            testset = TinyImageNetValDataset(
+                val_dir,
+                class_to_idx=trainset.class_to_idx,
+                transform=test_transform,
+            )
+        elif os.path.isdir(val_dir):
+            testset = datasets.ImageFolder(val_dir, transform=test_transform)
+            testset.targets = [label for _, label in testset.samples]
+        else:
+            raise FileNotFoundError(
+                f"Tiny ImageNet validation folder not found: {val_dir}"
+            )
     else:
         raise ValueError(f"Unknown dataset '{dataset_name}'")
 
@@ -479,4 +594,3 @@ if __name__ == '__main__':
                 random_ratio=0.4, return_metadata=True,
             )
             print(f"  random_difficulty client0: n={len(prd[0])} tier={md[0].get('tier')}")
-
