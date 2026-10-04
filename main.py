@@ -12,6 +12,7 @@ from src.client import Client
 from src.server import Server
 from torch.utils.data import DataLoader
 from models.vit import DEPTH
+from src.reliability import select_best_reliable_exit
 
 
 def get_args():
@@ -346,6 +347,62 @@ def get_args():
         "choice when the model is still untrained.",
     )
 
+    # Parameter-fault reliability (separate from adversarial robustness).
+    parser.add_argument(
+        "--reliability_pipeline",
+        action="store_true",
+        default=False,
+        help="Run baseline reliability evaluation, reliability-aware FL fine-tuning, post-FT evaluation, and best-exit selection in one command.",
+    )
+    parser.add_argument(
+        "--reliability_eval",
+        action="store_true",
+        default=False,
+        help="Evaluate transient FP32 parameter-fault reliability after normal training.",
+    )
+    parser.add_argument("--fault_trials", type=int, default=20, help="Fault trials per exit for reliability evaluation.")
+    parser.add_argument(
+        "--reliability_failure_drop",
+        type=float,
+        default=5.0,
+        help="A fault trial fails when accuracy drops by more than this many percentage points.",
+    )
+    parser.add_argument(
+        "--fault_seed",
+        type=int,
+        default=-1,
+        help="Reliability fault seed. -1 reuses --seed.",
+    )
+    parser.add_argument(
+        "--reliability_aware_ft",
+        action="store_true",
+        default=False,
+        help="Enable reliability-aware fault injection during ordinary local training. The pipeline enables it only in its fine-tuning phase.",
+    )
+    parser.add_argument("--fault_probability", type=float, default=0.10, help="Probability of a faulted second forward per local training batch.")
+    parser.add_argument("--reliability_lambda", type=float, default=0.10, help="Weight of faulty classification + consistency loss.")
+    parser.add_argument(
+        "--best_exit_reliability_tolerance",
+        type=float,
+        default=1.0,
+        help="Choose the shallowest exit within this many percentage points of the best mean faulty accuracy.",
+    )
+    parser.add_argument("--reliability_ft_rounds", type=int, default=5, help="Federated reliability-aware fine-tuning rounds used by --reliability_pipeline.")
+    parser.add_argument("--reliability_ft_epochs", type=int, default=1, help="Local epochs per reliability-aware fine-tuning round.")
+    parser.add_argument("--reliability_ft_lr", type=float, default=1e-4, help="Learning rate for reliability-aware fine-tuning.")
+    parser.add_argument(
+        "--reliability_max_batches",
+        type=int,
+        default=0,
+        help="Limit batches per reliability trial for smoke tests. 0 evaluates the full loader.",
+    )
+    parser.add_argument(
+        "--reliability_checkpoint_dir",
+        type=str,
+        default="results/checkpoints",
+        help="Directory for clean/reliability model checkpoints.",
+    )
+
     parser.set_defaults(iid=True)
     args = parser.parse_args()
     # Legacy: fixed exits used to be selected via --allocation_policy uniform|full.
@@ -398,6 +455,20 @@ def get_args():
     args.pgd_steps = max(1, int(args.pgd_steps))
     args.exit_flops_gflops = parse_float_list(args.exit_flops_gflops, "exit FLOPs") or []
     args.training_flops_per_client_round_tflops = float(max(0.0, args.training_flops_per_client_round_tflops))
+    args.fault_trials = max(1, int(args.fault_trials))
+    args.reliability_failure_drop = float(max(0.0, args.reliability_failure_drop))
+    if args.fault_seed < 0:
+        args.fault_seed = int(args.seed)
+    args.fault_probability = float(min(1.0, max(0.0, args.fault_probability)))
+    args.reliability_lambda = float(max(0.0, args.reliability_lambda))
+    args.best_exit_reliability_tolerance = float(max(0.0, args.best_exit_reliability_tolerance))
+    args.reliability_ft_rounds = max(1, int(args.reliability_ft_rounds))
+    args.reliability_ft_epochs = max(1, int(args.reliability_ft_epochs))
+    args.reliability_ft_lr = float(max(0.0, args.reliability_ft_lr))
+    args.reliability_max_batches = max(0, int(args.reliability_max_batches))
+    if args.reliability_pipeline:
+        args.reliability_eval = True
+        args.reliability_aware_ft = True
 
     return args
 
@@ -942,6 +1013,196 @@ def build_final_summary_table(args, depth, final_acc, final_loss, adaptive_resul
     }
 
 
+def _unique_checkpoint_path(path):
+    """Avoid silently overwriting a checkpoint from a different run."""
+    if not os.path.exists(path):
+        return path
+    root, ext = os.path.splitext(path)
+    suffix = 1
+    while os.path.exists(f"{root}_{suffix}{ext}"):
+        suffix += 1
+    return f"{root}_{suffix}{ext}"
+
+
+def save_model_checkpoint(server, args, phase, filename):
+    os.makedirs(args.reliability_checkpoint_dir, exist_ok=True)
+    path = _unique_checkpoint_path(os.path.join(args.reliability_checkpoint_dir, filename))
+    state = {
+        "phase": phase,
+        "seed": int(args.seed),
+        "args": vars(args),
+        "model_state_dict": {
+            key: value.detach().cpu().clone()
+            for key, value in server.get_weights().items()
+        },
+    }
+    torch.save(state, path)
+    print(f"  Reliability checkpoint saved: {path}")
+    return path
+
+
+def evaluate_reliability_snapshot(server, clients, test_loader, args, seed_offset=0):
+    print("\n  PARAMETER-FAULT RELIABILITY EVALUATION")
+    print("-" * 50)
+    print(
+        f"  trials/exit={args.fault_trials} | failure_drop>{args.reliability_failure_drop:.2f} pp | "
+        f"max_batches={args.reliability_max_batches or 'all'}"
+    )
+    global_results = server.evaluate_reliability(
+        test_loader,
+        fault_trials=args.fault_trials,
+        failure_drop_pp=args.reliability_failure_drop,
+        seed=args.fault_seed + int(seed_offset),
+        max_batches=args.reliability_max_batches,
+    )
+    client_results = {}
+    global_weights = server.get_weights()
+    for client in clients:
+        print(f"  Reliability: client {client.client_id}")
+        client_results[str(client.client_id)] = client.evaluate_reliability(
+            global_weights,
+            batch_size=args.local_bs,
+            fault_trials=args.fault_trials,
+            failure_drop_pp=args.reliability_failure_drop,
+            seed=args.fault_seed + int(seed_offset) + (client.client_id + 1) * 1_000_003,
+            max_batches=args.reliability_max_batches,
+        )
+    return {"global": global_results, "clients": client_results}
+
+
+def run_reliability_finetuning(server, clients, test_loader, args):
+    history = []
+    print("\n")
+    print_separator("=")
+    print("  RELIABILITY-AWARE FEDERATED FINE-TUNING")
+    print_separator("=")
+
+    for ft_round in range(args.reliability_ft_rounds):
+        global_weights = server.get_weights()
+        m = max(int(args.frac * args.num_users), 1)
+        idxs_users = np.random.choice(range(args.num_users), m, replace=False)
+        client_updates = []
+        losses = []
+        accs = []
+
+        print(
+            f"\n  Reliability FT round {ft_round + 1}/{args.reliability_ft_rounds} | "
+            f"lr={args.reliability_ft_lr:.6f}"
+        )
+        for idx in tqdm(idxs_users, desc=f"Reliability FT {ft_round + 1}", leave=False):
+            client = clients[int(idx)]
+            update, loss, acc = client.train(
+                global_weights,
+                epochs=args.reliability_ft_epochs,
+                batch_size=args.local_bs,
+                lr=args.reliability_ft_lr,
+                momentum=args.momentum,
+                weight_decay=args.weight_decay,
+                mixup_alpha=args.mixup_alpha,
+                cutmix_alpha=args.cutmix_alpha,
+                cutmix_prob=args.cutmix_prob,
+                warmup_epochs=0,
+                drop_path_rate=args.drop_path,
+                mu=args.fedprox_mu,
+                distill_weight=args.distill_weight,
+                distill_temp=args.distill_temp,
+                lr_schedule=args.lr_schedule,
+                attn_drop_rate=args.attn_drop,
+                train_max_exit_idx=None,
+                reliability_aware_ft=True,
+                fault_probability=args.fault_probability,
+                reliability_lambda=args.reliability_lambda,
+                fault_seed=args.fault_seed + 50_000_000 + (ft_round + 1) * 100_000 + int(idx),
+            )
+            client_updates.append(copy.deepcopy(update))
+            losses.append(float(loss))
+            accs.append(float(acc))
+
+        server.aggregate(client_updates)
+        _, global_acc, _ = server.evaluate(test_loader)
+        history.append(
+            {
+                "round": ft_round + 1,
+                "participating_clients": [int(i) for i in idxs_users],
+                "mean_train_loss": float(sum(losses) / len(losses)) if losses else 0.0,
+                "mean_train_accuracy": float(sum(accs) / len(accs)) if accs else 0.0,
+                "global_test_accuracy": float(global_acc),
+            }
+        )
+    return history
+
+
+def build_reliability_comparison(before, after, best_exits, depth):
+    global_key = f"exit_{depth}"
+    comparison = {
+        "global_full_depth_before": before["global"].get(global_key, {}),
+        "global_full_depth_after": after["global"].get(global_key, {}),
+        "clients_at_selected_exits": {},
+    }
+    for client_id, selected in best_exits.items():
+        exit_key = f"exit_{selected['selected_exit']}"
+        comparison["clients_at_selected_exits"][client_id] = {
+            "selected_exit": selected["selected_exit"],
+            "before": before["clients"].get(client_id, {}).get(exit_key, {}),
+            "after": after["clients"].get(client_id, {}).get(exit_key, {}),
+        }
+    return comparison
+
+
+def run_reliability_pipeline(server, clients, test_loader, args):
+    print("\n")
+    print_separator("=")
+    print("  RELIABILITY PIPELINE")
+    print_separator("=")
+    print("  Fault model: transient single-bit upset in an active FP32 parameter")
+    print("  Note: depth-based compute saving is a proxy, not measured FLOPs.")
+
+    clean_checkpoint = save_model_checkpoint(server, args, "clean_baseline", "clean_model.pt")
+    before = evaluate_reliability_snapshot(server, clients, test_loader, args, seed_offset=0)
+
+    fine_tuning_history = run_reliability_finetuning(server, clients, test_loader, args)
+    reliability_checkpoint = save_model_checkpoint(
+        server, args, "reliability_aware_finetuned", "reliability_model.pt"
+    )
+
+    after = evaluate_reliability_snapshot(server, clients, test_loader, args, seed_offset=10_000_000)
+
+    best_exits = {}
+    for client in clients:
+        client_key = str(client.client_id)
+        selected = select_best_reliable_exit(
+            after["clients"][client_key],
+            tolerance_pp=args.best_exit_reliability_tolerance,
+            depth=args.depth,
+        )
+        best_exits[client_key] = selected
+        # Apply the personalized reliable exit for subsequent deployment/evaluation.
+        client.set_assignment(
+            selected["selected_exit"],
+            complexity_score=client.complexity_score,
+            complexity_breakdown=client.complexity_breakdown,
+        )
+        print(
+            f"  Client {client_key}: reliable exit={selected['selected_exit']}/{args.depth} | "
+            f"faulty_acc={selected['faulty_accuracy']:.2f}% | "
+            f"depth-proxy saved={selected['compute_saved_percent']:.1f}%"
+        )
+
+    return {
+        "fault_model": "transient_single_bit_fp32_parameter_upset",
+        "failure_definition": f"faulty accuracy drop > {args.reliability_failure_drop} percentage points",
+        "before_finetuning": before,
+        "after_finetuning": after,
+        "best_exits": best_exits,
+        "comparison": build_reliability_comparison(before, after, best_exits, args.depth),
+        "fine_tuning_history": fine_tuning_history,
+        "checkpoints": {
+            "clean": clean_checkpoint,
+            "reliability_aware": reliability_checkpoint,
+        },
+    }
+
+
 def main():
     args = get_args()
     set_seed(args.seed)
@@ -985,6 +1246,10 @@ def main():
         f"PGD alpha: {args.pgd_alpha} | PGD steps: {args.pgd_steps}"
     )
     print()
+    print(
+        f"Parameter-fault reliability: pipeline={args.reliability_pipeline} | eval={args.reliability_eval} | "
+        f"trials/exit={args.fault_trials} | fault_prob={args.fault_probability} | lambda={args.reliability_lambda}"
+    )
 
     print(f"Loading {args.dataset.upper()} dataset...")
     trainset, testset = load_data(
@@ -1149,6 +1414,10 @@ def main():
                 lr_schedule=args.lr_schedule,
                 attn_drop_rate=args.attn_drop,
                 train_max_exit_idx=train_max,
+                reliability_aware_ft=(args.reliability_aware_ft and not args.reliability_pipeline),
+                fault_probability=args.fault_probability,
+                reliability_lambda=args.reliability_lambda,
+                fault_seed=args.fault_seed + (round_idx + 1) * 100_000 + int(idx),
             )
             client_updates.append(copy.deepcopy(update))
             local_losses.append(loss)
@@ -1639,6 +1908,18 @@ def main():
             adaptive_results=adaptive_results,
         ),
     }
+
+    if args.reliability_pipeline:
+        results_log["reliability"] = run_reliability_pipeline(
+            server, clients, test_loader, args
+        )
+    elif args.reliability_eval:
+        results_log["reliability"] = {
+            "fault_model": "transient_single_bit_fp32_parameter_upset",
+            "evaluation_only": evaluate_reliability_snapshot(
+                server, clients, test_loader, args, seed_offset=0
+            ),
+        }
 
     if args.save_results:
         save_results_log(args.save_results, results_log)

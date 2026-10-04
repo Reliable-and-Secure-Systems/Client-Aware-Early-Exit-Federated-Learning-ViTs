@@ -3,6 +3,7 @@ import torch.nn.functional as F
 import copy
 import time
 from models.vit import get_vit_cifar, EXIT_THRESHOLD
+from src.reliability import evaluate_model_reliability
 
 
 class Server:
@@ -1237,6 +1238,26 @@ class Server:
             )
 
         return result
+
+
+    def evaluate_reliability(
+        self,
+        testloader,
+        fault_trials=20,
+        failure_drop_pp=5.0,
+        seed=42,
+        max_batches=0,
+    ):
+        """Evaluate transient FP32 parameter-fault reliability at every global exit."""
+        return evaluate_model_reliability(
+            self.global_model,
+            testloader,
+            self.device,
+            fault_trials=fault_trials,
+            failure_drop_pp=failure_drop_pp,
+            seed=seed,
+            max_batches=max_batches,
+        )
 
 
     def evaluate_on_clients(self, clients):
