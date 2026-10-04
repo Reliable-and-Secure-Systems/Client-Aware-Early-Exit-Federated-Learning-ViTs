@@ -61,6 +61,34 @@ def test_sampling_is_deterministic():
     assert a == b
 
 
+
+
+class SequenceRng:
+    """Tiny deterministic RNG stub for testing weighted scalar sampling."""
+    def __init__(self, values):
+        self.values = iter(values)
+
+    def randrange(self, stop):
+        value = next(self.values)
+        assert 0 <= value < stop
+        return value
+
+
+def test_sampling_is_uniform_over_parameter_scalars_not_tensors():
+    model = ToyMultiExit()
+    # named_parameters order: fc0.weight(12), fc0.bias(3), fc1.weight(6), fc1.bias(2)
+    # Global scalar 0 -> first tensor, scalar 12 -> second tensor.
+    first = sample_fault_spec(model, 1, SequenceRng([0, 7]))
+    second = sample_fault_spec(model, 1, SequenceRng([12, 9]))
+    last = sample_fault_spec(model, 1, SequenceRng([22, 11]))
+    assert first.parameter_name == "fc0.weight" and first.scalar_index == 0
+    assert second.parameter_name == "fc0.bias" and second.scalar_index == 0
+    assert last.parameter_name == "fc1.bias" and last.scalar_index == 1
+    assert first.bit_index == 7
+    assert second.bit_index == 9
+    assert last.bit_index == 11
+
+
 def test_functional_fault_does_not_mutate_clean_model():
     torch.manual_seed(0)
     model = ToyMultiExit()
@@ -137,6 +165,7 @@ def test_backbone_block_fault_restores_leaf_parameters():
 if __name__ == "__main__":
     test_exactly_one_bit_changes()
     test_sampling_is_deterministic()
+    test_sampling_is_uniform_over_parameter_scalars_not_tensors()
     test_functional_fault_does_not_mutate_clean_model()
     test_backbone_block_fault_restores_leaf_parameters()
     print("reliability tests passed")

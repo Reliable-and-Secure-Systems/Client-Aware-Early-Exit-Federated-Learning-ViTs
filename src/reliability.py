@@ -130,12 +130,35 @@ def sample_fault_spec(
     if not candidates:
         raise RuntimeError(f"No active FP32 parameters available for exit {max_exit + 1}")
 
-    name, param = candidates[rng.randrange(len(candidates))]
-    scalar_index = rng.randrange(param.numel())
+    # Model a uniformly random SEU over the active FP32 parameter memory.
+    # Each scalar contributes 32 equally likely storage bits, so selecting a
+    # scalar uniformly across the concatenated active parameter space and then
+    # a bit uniformly in [0, 31] gives every active parameter bit equal
+    # probability. Sampling tensors uniformly would over-sample small tensors
+    # such as LayerNorm/bias parameters.
+    total_scalars = sum(param.numel() for _, param in candidates)
+    global_scalar_index = rng.randrange(total_scalars)
+
+    offset = 0
+    name = None
+    param = None
+    scalar_index = None
+    for candidate_name, candidate_param in candidates:
+        next_offset = offset + candidate_param.numel()
+        if global_scalar_index < next_offset:
+            name = candidate_name
+            param = candidate_param
+            scalar_index = global_scalar_index - offset
+            break
+        offset = next_offset
+
+    if name is None or param is None or scalar_index is None:
+        raise RuntimeError("Failed to map sampled scalar index to an active parameter")
+
     bit_index = rng.randrange(32)
     return FaultSpec(
         parameter_name=name,
-        scalar_index=scalar_index,
+        scalar_index=int(scalar_index),
         bit_index=bit_index,
         bit_category=bit_category(bit_index),
     )
