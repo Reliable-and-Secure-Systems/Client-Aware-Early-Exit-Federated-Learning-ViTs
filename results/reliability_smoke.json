@@ -1,0 +1,4705 @@
+{
+  "args": {
+    "dataset": "cifar100",
+    "data_root": "./data",
+    "rounds": 1,
+    "num_users": 3,
+    "frac": 0.34,
+    "epochs": 1,
+    "local_bs": 128,
+    "lr": 0.0005,
+    "lr_schedule": "cosine",
+    "lr_decay": 1.0,
+    "momentum": 0.9,
+    "weight_decay": 0.0005,
+    "iid": true,
+    "partition_strategy": "random",
+    "random_ratio": 0.4,
+    "dirichlet_alpha": 0.5,
+    "seed": 42,
+    "device": "cuda",
+    "mixup_alpha": 0.2,
+    "cutmix_alpha": 0.0,
+    "cutmix_prob": 0.5,
+    "drop_path": 0.1,
+    "attn_drop": 0.0,
+    "warmup_epochs": 1,
+    "exit_assignment": "full",
+    "allocation_policy": "complexity_deeper",
+    "uniform_exit": 3,
+    "probe_exit": 2,
+    "embed_dim": 256,
+    "depth": 6,
+    "num_heads": 4,
+    "mlp_drop": 0.0,
+    "use_randaugment": false,
+    "distill_weight": 0.1,
+    "distill_temp": 3.0,
+    "fedprox_mu": 0.0,
+    "server_momentum": 0.0,
+    "reassign_interval": 10,
+    "save_results": "results/reliability_smoke.json",
+    "exit_flops_gflops": [],
+    "training_flops_per_client_round_tflops": 0.0,
+    "energy_note": "not_measured",
+    "adaptive_eval": false,
+    "fixed_threshold": 0.6,
+    "adaptive_base_threshold": 0.6,
+    "adaptive_min_threshold": 0.45,
+    "adaptive_max_threshold": 0.95,
+    "adaptive_difficulty_weight": 0.25,
+    "adaptive_resource_weight": 0.1,
+    "robustness_eval": false,
+    "robustness_weight": 0.2,
+    "fgsm_epsilons": [
+      0.0001,
+      0.001,
+      0.01,
+      0.03,
+      0.05
+    ],
+    "pgd_eval": false,
+    "pgd_epsilons": [
+      0.0001,
+      0.001,
+      0.01
+    ],
+    "pgd_alpha": 0.0002,
+    "pgd_steps": 10,
+    "pgd_random_start": false,
+    "early_stop_acc": 0.0,
+    "early_stop_min_rounds": 1,
+    "convergence_patience": 0,
+    "convergence_min_delta": 0.05,
+    "min_exit": 1,
+    "full_depth_every": 0,
+    "always_full_clients": "",
+    "warmup_full_rounds": 0,
+    "reliability_pipeline": true,
+    "reliability_eval": true,
+    "fault_trials": 5,
+    "reliability_failure_drop": 5.0,
+    "fault_seed": 42,
+    "reliability_aware_ft": true,
+    "fault_probability": 0.1,
+    "reliability_lambda": 0.1,
+    "best_exit_reliability_tolerance": 1.0,
+    "reliability_ft_rounds": 1,
+    "reliability_ft_epochs": 1,
+    "reliability_ft_lr": 0.0001,
+    "reliability_max_batches": 1,
+    "reliability_checkpoint_dir": "results/checkpoints"
+  },
+  "methodology": {
+    "fixed_threshold": {
+      "description": "A sample exits at the first branch where max softmax confidence exceeds a fixed threshold.",
+      "rule": "exit if max(p_l(y|x)) >= T_fixed",
+      "threshold": 0.6
+    },
+    "global_resource_aware": {
+      "description": "A global adaptive rule changes the threshold per input using uncertainty-based difficulty and a resource-saving term.",
+      "rule": "T_l(x) = clip(T_base + lambda_d * Difficulty_l(x) - lambda_c * Resource_l, T_min, T_max)",
+      "difficulty": "Difficulty is computed from predictive uncertainty, using normalized entropy and low confidence.",
+      "resource_term": "The resource term lowers the threshold at shallower exits to encourage computation saving.",
+      "base_threshold": 0.6,
+      "difficulty_weight": 0.25,
+      "resource_weight": 0.1
+    },
+    "client_specific": {
+      "description": "Each client receives a threshold based on its local data complexity score. More heterogeneous or difficult clients use higher thresholds and therefore tend to exit deeper.",
+      "rule": "T_i = clip(T_base + lambda_d * S_i, T_min, T_max)",
+      "client_complexity": "S_i is the client complexity score estimated from label entropy and shallow-exit confidence.",
+      "base_threshold": 0.6,
+      "difficulty_weight": 0.25
+    },
+    "robustness_aware": {
+      "description": "The proposed method incorporates robustness risk into threshold selection. Samples with high uncertainty or low confidence are treated as more fragile and are pushed to deeper exits.",
+      "rule": "T_l(x) = clip(T_base + lambda_d * Difficulty_l(x) + lambda_r * RobustnessRisk_l(x) - lambda_c * Resource_l, T_min, T_max)",
+      "robustness_risk": "Robustness risk is estimated from uncertainty indicators such as normalized entropy and low confidence.",
+      "intuition": "Higher robustness risk increases the threshold, preventing fragile samples from exiting too early.",
+      "base_threshold": 0.6,
+      "difficulty_weight": 0.25,
+      "robustness_weight": 0.2,
+      "resource_weight": 0.1
+    },
+    "attacks": {
+      "fgsm": {
+        "description": "Single-step gradient sign attack used only during evaluation.",
+        "epsilons": [
+          0.0001,
+          0.001,
+          0.01,
+          0.03,
+          0.05
+        ]
+      },
+      "pgd": {
+        "description": "Iterative projected gradient attack used only during evaluation.",
+        "enabled": false,
+        "epsilons": [
+          0.0001,
+          0.001,
+          0.01
+        ],
+        "alpha": 0.0002,
+        "steps": 10,
+        "random_start": false
+      }
+    }
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "global_acc": 27.83,
+      "global_loss": 2.884675967542431,
+      "mean_client_acc": 30.515389692206156,
+      "worst_client_acc": 30.515389692206156,
+      "best_acc_so_far": 27.83,
+      "lr": 0.0005,
+      "round_time_sec": 225.8525106906891,
+      "participating_clients": 1,
+      "model_size_mb": 124.16098022460938,
+      "transmitted_mb": 248.32196044921875,
+      "per_exit": {
+        "1": {
+          "loss": 4.432200369262695,
+          "accuracy": 3.17
+        },
+        "2": {
+          "loss": 4.060462690734863,
+          "accuracy": 9.0
+        },
+        "3": {
+          "loss": 3.724645488357544,
+          "accuracy": 13.38
+        },
+        "4": {
+          "loss": 3.484902345275879,
+          "accuracy": 16.35
+        },
+        "5": {
+          "loss": 3.1889725524902346,
+          "accuracy": 23.28
+        },
+        "6": {
+          "loss": 2.883843304824829,
+          "accuracy": 27.83
+        }
+      },
+      "client_metrics": {
+        "0": {
+          "loss": 2.787032960965651,
+          "accuracy": 30.425391492170156,
+          "assigned_exit": 6,
+          "complexity_score": 0.9489841484602133
+        }
+      }
+    }
+  ],
+  "final": {
+    "global_accuracy": 27.83,
+    "global_loss": 2.884675967542431,
+    "best_accuracy": 27.83,
+    "mean_client_accuracy": 28.70799058277805,
+    "worst_client_accuracy": 27.51544969100618,
+    "convergence_round": 1,
+    "total_transmitted_mb": 248.32196044921875,
+    "avg_round_time_sec": 225.8525106906891,
+    "per_exit": {
+      "1": {
+        "loss": 4.432200369262695,
+        "accuracy": 3.17
+      },
+      "2": {
+        "loss": 4.060462690734863,
+        "accuracy": 9.0
+      },
+      "3": {
+        "loss": 3.724645488357544,
+        "accuracy": 13.38
+      },
+      "4": {
+        "loss": 3.484902345275879,
+        "accuracy": 16.35
+      },
+      "5": {
+        "loss": 3.1889725524902346,
+        "accuracy": 23.28
+      },
+      "6": {
+        "loss": 2.883843304824829,
+        "accuracy": 27.83
+      }
+    },
+    "client_metrics": {
+      "0": {
+        "loss": 2.7873363483429183,
+        "accuracy": 30.371392572148558,
+        "num_samples": 16667,
+        "assigned_exit": 6
+      },
+      "1": {
+        "loss": 2.9013320854960845,
+        "accuracy": 27.51544969100618,
+        "num_samples": 16667,
+        "assigned_exit": 6
+      },
+      "2": {
+        "loss": 2.8732834786452064,
+        "accuracy": 28.237129485179405,
+        "num_samples": 16666,
+        "assigned_exit": 6
+      }
+    },
+    "adaptive_evaluation": {
+      "full_depth_baseline": {
+        "loss": 2.884675967542431,
+        "accuracy": 27.83,
+        "avg_depth": 6.0,
+        "compute_saved": 0.0,
+        "exit_counts": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          10000
+        ],
+        "exit_percentages": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          100.0
+        ],
+        "inference_time_sec": 78.78355316771194,
+        "inference_time_ms_per_sample": 7.878355316771194
+      }
+    },
+    "full_depth_baseline": {
+      "loss": 2.884675967542431,
+      "accuracy": 27.83,
+      "avg_depth": 6.0,
+      "compute_saved": 0.0,
+      "exit_counts": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        10000
+      ],
+      "exit_percentages": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        100.0
+      ],
+      "inference_time_sec": 78.78355316771194,
+      "inference_time_ms_per_sample": 7.878355316771194
+    },
+    "summary_table": {
+      "columns": [
+        "method",
+        "clean_accuracy",
+        "fgsm_accuracy",
+        "pgd_accuracy",
+        "avg_exit_depth",
+        "compute_saved_percent",
+        "exit_percentages",
+        "avg_inference_flops_gflops",
+        "training_flops_per_client_round_tflops",
+        "inference_time_ms_per_sample",
+        "energy"
+      ],
+      "rows": [
+        {
+          "method": "full_depth_baseline",
+          "clean_accuracy": 27.83,
+          "loss": 2.884675967542431,
+          "avg_exit_depth": 6.0,
+          "compute_saved_percent": 0.0,
+          "exit_percentages": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            100.0
+          ],
+          "exit_counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            10000
+          ],
+          "inference_time_ms_per_sample": 7.878355316771194,
+          "avg_inference_flops_gflops": null,
+          "training_flops_per_client_round_tflops": null,
+          "energy": "not_measured",
+          "fgsm_accuracy": {},
+          "pgd_accuracy": {}
+        },
+        {
+          "method": "fixed_threshold",
+          "clean_accuracy": null,
+          "loss": null,
+          "avg_exit_depth": null,
+          "compute_saved_percent": null,
+          "exit_percentages": [],
+          "exit_counts": [],
+          "inference_time_ms_per_sample": null,
+          "avg_inference_flops_gflops": null,
+          "training_flops_per_client_round_tflops": null,
+          "energy": "not_measured",
+          "fgsm_accuracy": {},
+          "pgd_accuracy": {}
+        },
+        {
+          "method": "global_resource_aware",
+          "clean_accuracy": null,
+          "loss": null,
+          "avg_exit_depth": null,
+          "compute_saved_percent": null,
+          "exit_percentages": [],
+          "exit_counts": [],
+          "inference_time_ms_per_sample": null,
+          "avg_inference_flops_gflops": null,
+          "training_flops_per_client_round_tflops": null,
+          "energy": "not_measured",
+          "fgsm_accuracy": {},
+          "pgd_accuracy": {}
+        },
+        {
+          "method": "client_specific",
+          "clean_accuracy": null,
+          "loss": null,
+          "avg_exit_depth": null,
+          "compute_saved_percent": null,
+          "exit_percentages": [],
+          "exit_counts": [],
+          "inference_time_ms_per_sample": null,
+          "avg_inference_flops_gflops": null,
+          "training_flops_per_client_round_tflops": null,
+          "energy": "not_measured",
+          "fgsm_accuracy": {},
+          "pgd_accuracy": {}
+        },
+        {
+          "method": "robustness_aware",
+          "clean_accuracy": null,
+          "loss": null,
+          "avg_exit_depth": null,
+          "compute_saved_percent": null,
+          "exit_percentages": [],
+          "exit_counts": [],
+          "inference_time_ms_per_sample": null,
+          "avg_inference_flops_gflops": null,
+          "training_flops_per_client_round_tflops": null,
+          "energy": "not_measured",
+          "fgsm_accuracy": {},
+          "pgd_accuracy": {}
+        }
+      ]
+    }
+  },
+  "reliability": {
+    "fault_model": "transient_single_bit_fp32_parameter_upset",
+    "failure_definition": "faulty accuracy drop > 5.0 percentage points",
+    "before_finetuning": {
+      "global": {
+        "exit_1": {
+          "exit": 1,
+          "clean_accuracy": 4.6875,
+          "mean_faulty_accuracy": 4.6875,
+          "std_faulty_accuracy": 0.0,
+          "accuracy_drop": 0.0,
+          "failure_rate": 0.0,
+          "failure_rate_percent": 0.0,
+          "catastrophic_trial_rate": 0.0,
+          "number_of_fault_trials": 5,
+          "failure_threshold_pp": 5.0,
+          "clean_nonfinite_batches": 0,
+          "trials": [
+            {
+              "trial": 0,
+              "seed": 100045,
+              "parameter_name": "backbone.blocks.0.attn.proj.bias",
+              "scalar_index": 155,
+              "bit_index": 15,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 4.6875,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 0
+            },
+            {
+              "trial": 1,
+              "seed": 100046,
+              "parameter_name": "backbone.blocks.0.norm2.bias",
+              "scalar_index": 106,
+              "bit_index": 5,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 4.6875,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 0
+            },
+            {
+              "trial": 2,
+              "seed": 100047,
+              "parameter_name": "exit_heads.0.head.bias",
+              "scalar_index": 98,
+              "bit_index": 31,
+              "bit_category": "sign",
+              "faulty_accuracy": 4.6875,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 0
+            },
+            {
+              "trial": 3,
+              "seed": 100048,
+              "parameter_name": "backbone.blocks.0.mlp.fc2.bias",
+              "scalar_index": 272,
+              "bit_index": 2,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 4.6875,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 0
+            },
+            {
+              "trial": 4,
+              "seed": 100049,
+              "parameter_name": "exit_heads.0.norm.weight",
+              "scalar_index": 246,
+              "bit_index": 5,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 4.6875,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 0
+            }
+          ]
+        },
+        "exit_2": {
+          "exit": 2,
+          "clean_accuracy": 3.90625,
+          "mean_faulty_accuracy": 0.78125,
+          "std_faulty_accuracy": 1.5625,
+          "accuracy_drop": 3.125,
+          "failure_rate": 0.0,
+          "failure_rate_percent": 0.0,
+          "catastrophic_trial_rate": 0.8,
+          "number_of_fault_trials": 5,
+          "failure_threshold_pp": 5.0,
+          "clean_nonfinite_batches": 0,
+          "trials": [
+            {
+              "trial": 0,
+              "seed": 200048,
+              "parameter_name": "exit_heads.1.head.weight",
+              "scalar_index": 19609,
+              "bit_index": 28,
+              "bit_category": "exponent",
+              "faulty_accuracy": 3.90625,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 0
+            },
+            {
+              "trial": 1,
+              "seed": 200049,
+              "parameter_name": "backbone.blocks.1.mlp.fc1.weight",
+              "scalar_index": 308796,
+              "bit_index": 30,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 3.90625,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 2,
+              "seed": 200050,
+              "parameter_name": "backbone.blocks.1.mlp.fc1.weight",
+              "scalar_index": 315368,
+              "bit_index": 18,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 3.90625,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 3,
+              "seed": 200051,
+              "parameter_name": "backbone.blocks.0.norm2.bias",
+              "scalar_index": 114,
+              "bit_index": 5,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 3.90625,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 4,
+              "seed": 200052,
+              "parameter_name": "exit_heads.0.head.weight",
+              "scalar_index": 14142,
+              "bit_index": 30,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 3.90625,
+              "failed": false,
+              "nonfinite_batches": 1
+            }
+          ]
+        },
+        "exit_3": {
+          "exit": 3,
+          "clean_accuracy": 0.0,
+          "mean_faulty_accuracy": 0.0,
+          "std_faulty_accuracy": 0.0,
+          "accuracy_drop": 0.0,
+          "failure_rate": 0.0,
+          "failure_rate_percent": 0.0,
+          "catastrophic_trial_rate": 1.0,
+          "number_of_fault_trials": 5,
+          "failure_threshold_pp": 5.0,
+          "clean_nonfinite_batches": 1,
+          "trials": [
+            {
+              "trial": 0,
+              "seed": 300051,
+              "parameter_name": "exit_heads.2.norm.bias",
+              "scalar_index": 190,
+              "bit_index": 21,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 1,
+              "seed": 300052,
+              "parameter_name": "exit_heads.1.head.weight",
+              "scalar_index": 22541,
+              "bit_index": 19,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 2,
+              "seed": 300053,
+              "parameter_name": "backbone.blocks.0.mlp.fc1.weight",
+              "scalar_index": 413705,
+              "bit_index": 24,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 3,
+              "seed": 300054,
+              "parameter_name": "backbone.blocks.0.norm1.weight",
+              "scalar_index": 178,
+              "bit_index": 13,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 4,
+              "seed": 300055,
+              "parameter_name": "backbone.blocks.2.mlp.fc2.weight",
+              "scalar_index": 396126,
+              "bit_index": 13,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            }
+          ]
+        },
+        "exit_4": {
+          "exit": 4,
+          "clean_accuracy": 0.0,
+          "mean_faulty_accuracy": 0.0,
+          "std_faulty_accuracy": 0.0,
+          "accuracy_drop": 0.0,
+          "failure_rate": 0.0,
+          "failure_rate_percent": 0.0,
+          "catastrophic_trial_rate": 1.0,
+          "number_of_fault_trials": 5,
+          "failure_threshold_pp": 5.0,
+          "clean_nonfinite_batches": 1,
+          "trials": [
+            {
+              "trial": 0,
+              "seed": 400054,
+              "parameter_name": "backbone.blocks.2.attn.qkv.bias",
+              "scalar_index": 1117,
+              "bit_index": 17,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 1,
+              "seed": 400055,
+              "parameter_name": "backbone.blocks.3.mlp.fc2.weight",
+              "scalar_index": 467456,
+              "bit_index": 13,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 2,
+              "seed": 400056,
+              "parameter_name": "exit_heads.2.head.bias",
+              "scalar_index": 22,
+              "bit_index": 20,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 3,
+              "seed": 400057,
+              "parameter_name": "exit_heads.1.head.bias",
+              "scalar_index": 99,
+              "bit_index": 5,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 4,
+              "seed": 400058,
+              "parameter_name": "backbone.blocks.2.norm2.bias",
+              "scalar_index": 351,
+              "bit_index": 19,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            }
+          ]
+        },
+        "exit_5": {
+          "exit": 5,
+          "clean_accuracy": 0.0,
+          "mean_faulty_accuracy": 0.0,
+          "std_faulty_accuracy": 0.0,
+          "accuracy_drop": 0.0,
+          "failure_rate": 0.0,
+          "failure_rate_percent": 0.0,
+          "catastrophic_trial_rate": 1.0,
+          "number_of_fault_trials": 5,
+          "failure_threshold_pp": 5.0,
+          "clean_nonfinite_batches": 1,
+          "trials": [
+            {
+              "trial": 0,
+              "seed": 500057,
+              "parameter_name": "backbone.blocks.3.norm1.bias",
+              "scalar_index": 186,
+              "bit_index": 29,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 1,
+              "seed": 500058,
+              "parameter_name": "backbone.blocks.0.mlp.fc1.bias",
+              "scalar_index": 1104,
+              "bit_index": 1,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 2,
+              "seed": 500059,
+              "parameter_name": "backbone.blocks.2.attn.qkv.bias",
+              "scalar_index": 699,
+              "bit_index": 8,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 3,
+              "seed": 500060,
+              "parameter_name": "backbone.blocks.0.norm1.bias",
+              "scalar_index": 372,
+              "bit_index": 28,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 4,
+              "seed": 500061,
+              "parameter_name": "backbone.pos_embed",
+              "scalar_index": 32975,
+              "bit_index": 20,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            }
+          ]
+        },
+        "exit_6": {
+          "exit": 6,
+          "clean_accuracy": 0.0,
+          "mean_faulty_accuracy": 0.0,
+          "std_faulty_accuracy": 0.0,
+          "accuracy_drop": 0.0,
+          "failure_rate": 0.0,
+          "failure_rate_percent": 0.0,
+          "catastrophic_trial_rate": 1.0,
+          "number_of_fault_trials": 5,
+          "failure_threshold_pp": 5.0,
+          "clean_nonfinite_batches": 1,
+          "trials": [
+            {
+              "trial": 0,
+              "seed": 600060,
+              "parameter_name": "exit_heads.4.norm.bias",
+              "scalar_index": 181,
+              "bit_index": 29,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 1,
+              "seed": 600061,
+              "parameter_name": "backbone.blocks.5.mlp.fc1.bias",
+              "scalar_index": 1340,
+              "bit_index": 18,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 2,
+              "seed": 600062,
+              "parameter_name": "backbone.blocks.4.attn.qkv.bias",
+              "scalar_index": 777,
+              "bit_index": 29,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 3,
+              "seed": 600063,
+              "parameter_name": "exit_heads.1.head.bias",
+              "scalar_index": 42,
+              "bit_index": 10,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 4,
+              "seed": 600064,
+              "parameter_name": "backbone.blocks.2.attn.qkv.bias",
+              "scalar_index": 431,
+              "bit_index": 15,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            }
+          ]
+        }
+      },
+      "clients": {
+        "0": {
+          "exit_1": {
+            "exit": 1,
+            "clean_accuracy": 1.5625,
+            "mean_faulty_accuracy": 1.5625,
+            "std_faulty_accuracy": 0.6987712429686843,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 0.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 0,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 1100048,
+                "parameter_name": "exit_heads.0.norm.bias",
+                "scalar_index": 206,
+                "bit_index": 12,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 1.5625,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 1,
+                "seed": 1100049,
+                "parameter_name": "backbone.blocks.0.attn.qkv.bias",
+                "scalar_index": 0,
+                "bit_index": 30,
+                "bit_category": "exponent",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 2,
+                "seed": 1100050,
+                "parameter_name": "backbone.patch_embed.proj.bias",
+                "scalar_index": 124,
+                "bit_index": 3,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.78125,
+                "accuracy_drop_pp": 0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 3,
+                "seed": 1100051,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.bias",
+                "scalar_index": 59,
+                "bit_index": 2,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.78125,
+                "accuracy_drop_pp": 0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 4,
+                "seed": 1100052,
+                "parameter_name": "backbone.cls_token",
+                "scalar_index": 276,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              }
+            ]
+          },
+          "exit_2": {
+            "exit": 2,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 1200051,
+                "parameter_name": "exit_heads.0.head.bias",
+                "scalar_index": 41,
+                "bit_index": 16,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 1200052,
+                "parameter_name": "backbone.blocks.0.attn.qkv.bias",
+                "scalar_index": 108,
+                "bit_index": 5,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 1200053,
+                "parameter_name": "backbone.blocks.1.attn.proj.bias",
+                "scalar_index": 370,
+                "bit_index": 22,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 1200054,
+                "parameter_name": "backbone.blocks.1.mlp.fc2.bias",
+                "scalar_index": 86,
+                "bit_index": 0,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 1200055,
+                "parameter_name": "backbone.blocks.1.norm2.weight",
+                "scalar_index": 236,
+                "bit_index": 24,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_3": {
+            "exit": 3,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 1300054,
+                "parameter_name": "backbone.blocks.1.attn.proj.weight",
+                "scalar_index": 70109,
+                "bit_index": 19,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 1300055,
+                "parameter_name": "backbone.blocks.1.norm1.weight",
+                "scalar_index": 9,
+                "bit_index": 27,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 1300056,
+                "parameter_name": "exit_heads.1.norm.weight",
+                "scalar_index": 152,
+                "bit_index": 1,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 1300057,
+                "parameter_name": "backbone.patch_embed.proj.bias",
+                "scalar_index": 241,
+                "bit_index": 31,
+                "bit_category": "sign",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 1300058,
+                "parameter_name": "backbone.blocks.2.norm1.bias",
+                "scalar_index": 302,
+                "bit_index": 17,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_4": {
+            "exit": 4,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 1400057,
+                "parameter_name": "backbone.blocks.3.attn.qkv.weight",
+                "scalar_index": 60225,
+                "bit_index": 19,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 1400058,
+                "parameter_name": "backbone.blocks.3.norm2.bias",
+                "scalar_index": 286,
+                "bit_index": 28,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 1400059,
+                "parameter_name": "backbone.blocks.2.attn.proj.weight",
+                "scalar_index": 89282,
+                "bit_index": 0,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 1400060,
+                "parameter_name": "backbone.blocks.1.norm2.bias",
+                "scalar_index": 141,
+                "bit_index": 1,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 1400061,
+                "parameter_name": "backbone.patch_embed.proj.weight",
+                "scalar_index": 226501,
+                "bit_index": 21,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_5": {
+            "exit": 5,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 1500060,
+                "parameter_name": "exit_heads.2.head.weight",
+                "scalar_index": 31035,
+                "bit_index": 26,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 1500061,
+                "parameter_name": "backbone.blocks.3.norm1.bias",
+                "scalar_index": 60,
+                "bit_index": 12,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 1500062,
+                "parameter_name": "backbone.blocks.1.norm1.bias",
+                "scalar_index": 342,
+                "bit_index": 18,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 1500063,
+                "parameter_name": "backbone.blocks.4.attn.proj.weight",
+                "scalar_index": 90464,
+                "bit_index": 1,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 1500064,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.weight",
+                "scalar_index": 469729,
+                "bit_index": 24,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_6": {
+            "exit": 6,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 1600063,
+                "parameter_name": "exit_heads.1.head.bias",
+                "scalar_index": 79,
+                "bit_index": 15,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 1600064,
+                "parameter_name": "backbone.blocks.2.mlp.fc2.bias",
+                "scalar_index": 255,
+                "bit_index": 1,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 1600065,
+                "parameter_name": "backbone.blocks.5.attn.qkv.bias",
+                "scalar_index": 968,
+                "bit_index": 21,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 1600066,
+                "parameter_name": "backbone.blocks.2.attn.qkv.bias",
+                "scalar_index": 148,
+                "bit_index": 6,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 1600067,
+                "parameter_name": "backbone.blocks.1.mlp.fc1.bias",
+                "scalar_index": 288,
+                "bit_index": 19,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          }
+        },
+        "1": {
+          "exit_1": {
+            "exit": 1,
+            "clean_accuracy": 3.90625,
+            "mean_faulty_accuracy": 2.96875,
+            "std_faulty_accuracy": 0.3125,
+            "accuracy_drop": 0.9375,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 0.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 0,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 2100051,
+                "parameter_name": "exit_heads.0.norm.bias",
+                "scalar_index": 75,
+                "bit_index": 31,
+                "bit_category": "sign",
+                "faulty_accuracy": 3.125,
+                "accuracy_drop_pp": 0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 1,
+                "seed": 2100052,
+                "parameter_name": "backbone.blocks.0.mlp.fc2.weight",
+                "scalar_index": 145312,
+                "bit_index": 19,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 3.125,
+                "accuracy_drop_pp": 0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 2,
+                "seed": 2100053,
+                "parameter_name": "backbone.blocks.0.norm1.weight",
+                "scalar_index": 87,
+                "bit_index": 6,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 3.125,
+                "accuracy_drop_pp": 0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 3,
+                "seed": 2100054,
+                "parameter_name": "backbone.pos_embed",
+                "scalar_index": 17218,
+                "bit_index": 5,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": 1.5625,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 4,
+                "seed": 2100055,
+                "parameter_name": "backbone.patch_embed.proj.weight",
+                "scalar_index": 136594,
+                "bit_index": 8,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 3.125,
+                "accuracy_drop_pp": 0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              }
+            ]
+          },
+          "exit_2": {
+            "exit": 2,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 2200054,
+                "parameter_name": "backbone.blocks.0.mlp.fc2.bias",
+                "scalar_index": 94,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 2200055,
+                "parameter_name": "backbone.blocks.1.attn.proj.weight",
+                "scalar_index": 2763,
+                "bit_index": 24,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 2200056,
+                "parameter_name": "backbone.blocks.1.norm2.weight",
+                "scalar_index": 194,
+                "bit_index": 14,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 2200057,
+                "parameter_name": "backbone.patch_embed.proj.bias",
+                "scalar_index": 365,
+                "bit_index": 13,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 2200058,
+                "parameter_name": "exit_heads.0.norm.weight",
+                "scalar_index": 353,
+                "bit_index": 21,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_3": {
+            "exit": 3,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 2300057,
+                "parameter_name": "backbone.blocks.1.mlp.fc2.weight",
+                "scalar_index": 369752,
+                "bit_index": 8,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 2300058,
+                "parameter_name": "backbone.blocks.1.mlp.fc1.bias",
+                "scalar_index": 1132,
+                "bit_index": 9,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 2300059,
+                "parameter_name": "backbone.pos_embed",
+                "scalar_index": 34780,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 2300060,
+                "parameter_name": "exit_heads.1.head.weight",
+                "scalar_index": 30160,
+                "bit_index": 18,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 2300061,
+                "parameter_name": "backbone.blocks.0.norm2.bias",
+                "scalar_index": 282,
+                "bit_index": 15,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_4": {
+            "exit": 4,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 2400060,
+                "parameter_name": "backbone.cls_token",
+                "scalar_index": 35,
+                "bit_index": 4,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 2400061,
+                "parameter_name": "backbone.patch_embed.proj.bias",
+                "scalar_index": 92,
+                "bit_index": 18,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 2400062,
+                "parameter_name": "backbone.cls_token",
+                "scalar_index": 35,
+                "bit_index": 18,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 2400063,
+                "parameter_name": "exit_heads.3.head.bias",
+                "scalar_index": 20,
+                "bit_index": 15,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 2400064,
+                "parameter_name": "backbone.blocks.3.norm1.weight",
+                "scalar_index": 45,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_5": {
+            "exit": 5,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 2500063,
+                "parameter_name": "backbone.blocks.1.norm1.weight",
+                "scalar_index": 29,
+                "bit_index": 3,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 2500064,
+                "parameter_name": "exit_heads.1.head.bias",
+                "scalar_index": 31,
+                "bit_index": 16,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 2500065,
+                "parameter_name": "exit_heads.2.norm.bias",
+                "scalar_index": 320,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 2500066,
+                "parameter_name": "backbone.blocks.3.norm2.bias",
+                "scalar_index": 288,
+                "bit_index": 21,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 2500067,
+                "parameter_name": "backbone.blocks.4.mlp.fc1.bias",
+                "scalar_index": 986,
+                "bit_index": 3,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_6": {
+            "exit": 6,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 2600066,
+                "parameter_name": "exit_heads.3.head.bias",
+                "scalar_index": 72,
+                "bit_index": 5,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 2600067,
+                "parameter_name": "exit_heads.0.head.weight",
+                "scalar_index": 5573,
+                "bit_index": 30,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 2600068,
+                "parameter_name": "exit_heads.5.norm.weight",
+                "scalar_index": 312,
+                "bit_index": 28,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 2600069,
+                "parameter_name": "backbone.blocks.1.attn.proj.weight",
+                "scalar_index": 67175,
+                "bit_index": 1,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 2600070,
+                "parameter_name": "backbone.patch_embed.proj.bias",
+                "scalar_index": 270,
+                "bit_index": 0,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          }
+        },
+        "2": {
+          "exit_1": {
+            "exit": 1,
+            "clean_accuracy": 1.5625,
+            "mean_faulty_accuracy": 2.34375,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": -0.78125,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 0.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 0,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 3100054,
+                "parameter_name": "backbone.blocks.0.mlp.fc2.weight",
+                "scalar_index": 250954,
+                "bit_index": 11,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 1,
+                "seed": 3100055,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.weight",
+                "scalar_index": 32842,
+                "bit_index": 18,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 2,
+                "seed": 3100056,
+                "parameter_name": "backbone.patch_embed.proj.weight",
+                "scalar_index": 33730,
+                "bit_index": 6,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 3,
+                "seed": 3100057,
+                "parameter_name": "exit_heads.0.norm.bias",
+                "scalar_index": 194,
+                "bit_index": 16,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 4,
+                "seed": 3100058,
+                "parameter_name": "exit_heads.0.norm.weight",
+                "scalar_index": 105,
+                "bit_index": 6,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              }
+            ]
+          },
+          "exit_2": {
+            "exit": 2,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 3200057,
+                "parameter_name": "backbone.blocks.1.norm1.bias",
+                "scalar_index": 233,
+                "bit_index": 29,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 3200058,
+                "parameter_name": "backbone.blocks.0.norm2.bias",
+                "scalar_index": 366,
+                "bit_index": 3,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 3200059,
+                "parameter_name": "backbone.cls_token",
+                "scalar_index": 25,
+                "bit_index": 5,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 3200060,
+                "parameter_name": "backbone.blocks.0.norm2.weight",
+                "scalar_index": 370,
+                "bit_index": 31,
+                "bit_category": "sign",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 3200061,
+                "parameter_name": "backbone.blocks.1.mlp.fc1.weight",
+                "scalar_index": 328985,
+                "bit_index": 27,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_3": {
+            "exit": 3,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 3300060,
+                "parameter_name": "backbone.blocks.2.norm1.weight",
+                "scalar_index": 68,
+                "bit_index": 22,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 3300061,
+                "parameter_name": "backbone.blocks.0.norm2.bias",
+                "scalar_index": 140,
+                "bit_index": 10,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 3300062,
+                "parameter_name": "backbone.blocks.0.attn.proj.weight",
+                "scalar_index": 77301,
+                "bit_index": 4,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 3300063,
+                "parameter_name": "backbone.patch_embed.proj.weight",
+                "scalar_index": 289756,
+                "bit_index": 20,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 3300064,
+                "parameter_name": "backbone.blocks.2.attn.proj.bias",
+                "scalar_index": 217,
+                "bit_index": 22,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_4": {
+            "exit": 4,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 3400063,
+                "parameter_name": "backbone.blocks.3.norm1.bias",
+                "scalar_index": 173,
+                "bit_index": 31,
+                "bit_category": "sign",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 3400064,
+                "parameter_name": "backbone.blocks.2.attn.proj.bias",
+                "scalar_index": 270,
+                "bit_index": 8,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 3400065,
+                "parameter_name": "exit_heads.0.norm.weight",
+                "scalar_index": 32,
+                "bit_index": 9,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 3400066,
+                "parameter_name": "backbone.blocks.2.attn.qkv.weight",
+                "scalar_index": 390648,
+                "bit_index": 21,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 3400067,
+                "parameter_name": "backbone.blocks.2.norm2.weight",
+                "scalar_index": 213,
+                "bit_index": 22,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_5": {
+            "exit": 5,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 3500066,
+                "parameter_name": "backbone.blocks.2.attn.proj.weight",
+                "scalar_index": 5518,
+                "bit_index": 14,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 3500067,
+                "parameter_name": "exit_heads.1.head.weight",
+                "scalar_index": 23166,
+                "bit_index": 8,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 3500068,
+                "parameter_name": "backbone.blocks.0.norm1.bias",
+                "scalar_index": 178,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 3500069,
+                "parameter_name": "backbone.blocks.4.attn.qkv.bias",
+                "scalar_index": 46,
+                "bit_index": 20,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 3500070,
+                "parameter_name": "backbone.blocks.3.mlp.fc1.bias",
+                "scalar_index": 177,
+                "bit_index": 8,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_6": {
+            "exit": 6,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 3600069,
+                "parameter_name": "backbone.blocks.4.mlp.fc1.weight",
+                "scalar_index": 512684,
+                "bit_index": 3,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 3600070,
+                "parameter_name": "backbone.blocks.3.attn.qkv.bias",
+                "scalar_index": 258,
+                "bit_index": 5,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 3600071,
+                "parameter_name": "backbone.blocks.3.attn.proj.bias",
+                "scalar_index": 158,
+                "bit_index": 6,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 3600072,
+                "parameter_name": "backbone.blocks.5.attn.qkv.weight",
+                "scalar_index": 215106,
+                "bit_index": 20,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 3600073,
+                "parameter_name": "backbone.blocks.0.norm1.weight",
+                "scalar_index": 254,
+                "bit_index": 15,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    "after_finetuning": {
+      "global": {
+        "exit_1": {
+          "exit": 1,
+          "clean_accuracy": 0.0,
+          "mean_faulty_accuracy": 0.0,
+          "std_faulty_accuracy": 0.0,
+          "accuracy_drop": 0.0,
+          "failure_rate": 0.0,
+          "failure_rate_percent": 0.0,
+          "catastrophic_trial_rate": 1.0,
+          "number_of_fault_trials": 5,
+          "failure_threshold_pp": 5.0,
+          "clean_nonfinite_batches": 1,
+          "trials": [
+            {
+              "trial": 0,
+              "seed": 10100045,
+              "parameter_name": "backbone.patch_embed.proj.bias",
+              "scalar_index": 276,
+              "bit_index": 3,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 1,
+              "seed": 10100046,
+              "parameter_name": "backbone.blocks.0.mlp.fc2.bias",
+              "scalar_index": 331,
+              "bit_index": 24,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 2,
+              "seed": 10100047,
+              "parameter_name": "backbone.pos_embed",
+              "scalar_index": 12920,
+              "bit_index": 18,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 3,
+              "seed": 10100048,
+              "parameter_name": "backbone.patch_embed.proj.bias",
+              "scalar_index": 373,
+              "bit_index": 1,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 4,
+              "seed": 10100049,
+              "parameter_name": "backbone.cls_token",
+              "scalar_index": 43,
+              "bit_index": 18,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            }
+          ]
+        },
+        "exit_2": {
+          "exit": 2,
+          "clean_accuracy": 0.0,
+          "mean_faulty_accuracy": 0.0,
+          "std_faulty_accuracy": 0.0,
+          "accuracy_drop": 0.0,
+          "failure_rate": 0.0,
+          "failure_rate_percent": 0.0,
+          "catastrophic_trial_rate": 1.0,
+          "number_of_fault_trials": 5,
+          "failure_threshold_pp": 5.0,
+          "clean_nonfinite_batches": 1,
+          "trials": [
+            {
+              "trial": 0,
+              "seed": 10200048,
+              "parameter_name": "backbone.patch_embed.proj.weight",
+              "scalar_index": 245969,
+              "bit_index": 28,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 1,
+              "seed": 10200049,
+              "parameter_name": "exit_heads.0.head.bias",
+              "scalar_index": 20,
+              "bit_index": 31,
+              "bit_category": "sign",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 2,
+              "seed": 10200050,
+              "parameter_name": "backbone.blocks.0.mlp.fc1.weight",
+              "scalar_index": 445952,
+              "bit_index": 5,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 3,
+              "seed": 10200051,
+              "parameter_name": "backbone.blocks.1.mlp.fc2.bias",
+              "scalar_index": 291,
+              "bit_index": 23,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 4,
+              "seed": 10200052,
+              "parameter_name": "backbone.blocks.0.norm2.bias",
+              "scalar_index": 235,
+              "bit_index": 29,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            }
+          ]
+        },
+        "exit_3": {
+          "exit": 3,
+          "clean_accuracy": 0.0,
+          "mean_faulty_accuracy": 0.0,
+          "std_faulty_accuracy": 0.0,
+          "accuracy_drop": 0.0,
+          "failure_rate": 0.0,
+          "failure_rate_percent": 0.0,
+          "catastrophic_trial_rate": 1.0,
+          "number_of_fault_trials": 5,
+          "failure_threshold_pp": 5.0,
+          "clean_nonfinite_batches": 1,
+          "trials": [
+            {
+              "trial": 0,
+              "seed": 10300051,
+              "parameter_name": "exit_heads.1.head.bias",
+              "scalar_index": 40,
+              "bit_index": 23,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 1,
+              "seed": 10300052,
+              "parameter_name": "backbone.blocks.2.attn.proj.weight",
+              "scalar_index": 96280,
+              "bit_index": 17,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 2,
+              "seed": 10300053,
+              "parameter_name": "backbone.blocks.2.mlp.fc2.weight",
+              "scalar_index": 58776,
+              "bit_index": 23,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 3,
+              "seed": 10300054,
+              "parameter_name": "backbone.blocks.2.norm1.bias",
+              "scalar_index": 153,
+              "bit_index": 25,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 4,
+              "seed": 10300055,
+              "parameter_name": "backbone.blocks.0.attn.proj.weight",
+              "scalar_index": 13330,
+              "bit_index": 25,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            }
+          ]
+        },
+        "exit_4": {
+          "exit": 4,
+          "clean_accuracy": 0.0,
+          "mean_faulty_accuracy": 0.0,
+          "std_faulty_accuracy": 0.0,
+          "accuracy_drop": 0.0,
+          "failure_rate": 0.0,
+          "failure_rate_percent": 0.0,
+          "catastrophic_trial_rate": 1.0,
+          "number_of_fault_trials": 5,
+          "failure_threshold_pp": 5.0,
+          "clean_nonfinite_batches": 1,
+          "trials": [
+            {
+              "trial": 0,
+              "seed": 10400054,
+              "parameter_name": "backbone.blocks.1.mlp.fc2.weight",
+              "scalar_index": 490563,
+              "bit_index": 11,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 1,
+              "seed": 10400055,
+              "parameter_name": "backbone.blocks.3.norm1.bias",
+              "scalar_index": 63,
+              "bit_index": 13,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 2,
+              "seed": 10400056,
+              "parameter_name": "exit_heads.3.norm.bias",
+              "scalar_index": 86,
+              "bit_index": 5,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 3,
+              "seed": 10400057,
+              "parameter_name": "exit_heads.1.head.bias",
+              "scalar_index": 28,
+              "bit_index": 0,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 4,
+              "seed": 10400058,
+              "parameter_name": "backbone.blocks.1.norm1.bias",
+              "scalar_index": 304,
+              "bit_index": 20,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            }
+          ]
+        },
+        "exit_5": {
+          "exit": 5,
+          "clean_accuracy": 0.0,
+          "mean_faulty_accuracy": 0.0,
+          "std_faulty_accuracy": 0.0,
+          "accuracy_drop": 0.0,
+          "failure_rate": 0.0,
+          "failure_rate_percent": 0.0,
+          "catastrophic_trial_rate": 1.0,
+          "number_of_fault_trials": 5,
+          "failure_threshold_pp": 5.0,
+          "clean_nonfinite_batches": 1,
+          "trials": [
+            {
+              "trial": 0,
+              "seed": 10500057,
+              "parameter_name": "backbone.patch_embed.proj.bias",
+              "scalar_index": 364,
+              "bit_index": 1,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 1,
+              "seed": 10500058,
+              "parameter_name": "backbone.blocks.3.mlp.fc2.weight",
+              "scalar_index": 367784,
+              "bit_index": 18,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 2,
+              "seed": 10500059,
+              "parameter_name": "backbone.blocks.2.norm1.bias",
+              "scalar_index": 359,
+              "bit_index": 7,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 3,
+              "seed": 10500060,
+              "parameter_name": "backbone.blocks.4.norm1.bias",
+              "scalar_index": 177,
+              "bit_index": 23,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 4,
+              "seed": 10500061,
+              "parameter_name": "backbone.blocks.1.norm2.weight",
+              "scalar_index": 274,
+              "bit_index": 21,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            }
+          ]
+        },
+        "exit_6": {
+          "exit": 6,
+          "clean_accuracy": 0.0,
+          "mean_faulty_accuracy": 0.0,
+          "std_faulty_accuracy": 0.0,
+          "accuracy_drop": 0.0,
+          "failure_rate": 0.0,
+          "failure_rate_percent": 0.0,
+          "catastrophic_trial_rate": 1.0,
+          "number_of_fault_trials": 5,
+          "failure_threshold_pp": 5.0,
+          "clean_nonfinite_batches": 1,
+          "trials": [
+            {
+              "trial": 0,
+              "seed": 10600060,
+              "parameter_name": "backbone.blocks.2.mlp.fc2.weight",
+              "scalar_index": 66113,
+              "bit_index": 29,
+              "bit_category": "exponent",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 1,
+              "seed": 10600061,
+              "parameter_name": "backbone.blocks.1.mlp.fc1.bias",
+              "scalar_index": 841,
+              "bit_index": 5,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 2,
+              "seed": 10600062,
+              "parameter_name": "backbone.blocks.0.mlp.fc2.weight",
+              "scalar_index": 148383,
+              "bit_index": 11,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 3,
+              "seed": 10600063,
+              "parameter_name": "backbone.blocks.4.norm1.weight",
+              "scalar_index": 296,
+              "bit_index": 1,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            },
+            {
+              "trial": 4,
+              "seed": 10600064,
+              "parameter_name": "backbone.blocks.2.norm1.weight",
+              "scalar_index": 15,
+              "bit_index": 2,
+              "bit_category": "mantissa",
+              "faulty_accuracy": 0.0,
+              "accuracy_drop_pp": 0.0,
+              "failed": false,
+              "nonfinite_batches": 1
+            }
+          ]
+        }
+      },
+      "clients": {
+        "0": {
+          "exit_1": {
+            "exit": 1,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 11100048,
+                "parameter_name": "exit_heads.0.norm.bias",
+                "scalar_index": 88,
+                "bit_index": 11,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 11100049,
+                "parameter_name": "backbone.patch_embed.proj.weight",
+                "scalar_index": 294369,
+                "bit_index": 8,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 11100050,
+                "parameter_name": "backbone.blocks.0.mlp.fc2.bias",
+                "scalar_index": 348,
+                "bit_index": 5,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 11100051,
+                "parameter_name": "backbone.blocks.0.norm2.bias",
+                "scalar_index": 263,
+                "bit_index": 0,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 11100052,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.bias",
+                "scalar_index": 1451,
+                "bit_index": 11,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_2": {
+            "exit": 2,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 11200051,
+                "parameter_name": "backbone.blocks.1.attn.qkv.weight",
+                "scalar_index": 436524,
+                "bit_index": 17,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 11200052,
+                "parameter_name": "backbone.blocks.1.norm1.bias",
+                "scalar_index": 320,
+                "bit_index": 6,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 11200053,
+                "parameter_name": "backbone.blocks.1.attn.qkv.bias",
+                "scalar_index": 590,
+                "bit_index": 20,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 11200054,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.weight",
+                "scalar_index": 205342,
+                "bit_index": 12,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 11200055,
+                "parameter_name": "backbone.blocks.1.mlp.fc1.weight",
+                "scalar_index": 913,
+                "bit_index": 9,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_3": {
+            "exit": 3,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 11300054,
+                "parameter_name": "backbone.blocks.2.mlp.fc2.weight",
+                "scalar_index": 448111,
+                "bit_index": 23,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 11300055,
+                "parameter_name": "backbone.blocks.1.mlp.fc2.bias",
+                "scalar_index": 347,
+                "bit_index": 18,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 11300056,
+                "parameter_name": "backbone.blocks.2.norm2.weight",
+                "scalar_index": 277,
+                "bit_index": 10,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 11300057,
+                "parameter_name": "backbone.cls_token",
+                "scalar_index": 325,
+                "bit_index": 24,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 11300058,
+                "parameter_name": "backbone.blocks.2.attn.proj.weight",
+                "scalar_index": 20500,
+                "bit_index": 12,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_4": {
+            "exit": 4,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 11400057,
+                "parameter_name": "backbone.blocks.3.attn.qkv.bias",
+                "scalar_index": 378,
+                "bit_index": 31,
+                "bit_category": "sign",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 11400058,
+                "parameter_name": "backbone.blocks.2.mlp.fc2.weight",
+                "scalar_index": 498055,
+                "bit_index": 10,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 11400059,
+                "parameter_name": "backbone.blocks.2.norm2.weight",
+                "scalar_index": 253,
+                "bit_index": 28,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 11400060,
+                "parameter_name": "backbone.blocks.0.attn.qkv.weight",
+                "scalar_index": 11002,
+                "bit_index": 2,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 11400061,
+                "parameter_name": "backbone.blocks.0.norm1.bias",
+                "scalar_index": 180,
+                "bit_index": 15,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_5": {
+            "exit": 5,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 11500060,
+                "parameter_name": "backbone.blocks.4.norm1.bias",
+                "scalar_index": 209,
+                "bit_index": 24,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 11500061,
+                "parameter_name": "backbone.blocks.2.mlp.fc2.bias",
+                "scalar_index": 20,
+                "bit_index": 31,
+                "bit_category": "sign",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 11500062,
+                "parameter_name": "backbone.blocks.4.mlp.fc1.weight",
+                "scalar_index": 498442,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 11500063,
+                "parameter_name": "backbone.blocks.1.mlp.fc2.bias",
+                "scalar_index": 233,
+                "bit_index": 20,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 11500064,
+                "parameter_name": "backbone.blocks.2.norm2.weight",
+                "scalar_index": 338,
+                "bit_index": 22,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_6": {
+            "exit": 6,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 11600063,
+                "parameter_name": "backbone.blocks.1.attn.qkv.weight",
+                "scalar_index": 295572,
+                "bit_index": 3,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 11600064,
+                "parameter_name": "exit_heads.5.norm.weight",
+                "scalar_index": 291,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 11600065,
+                "parameter_name": "exit_heads.1.head.bias",
+                "scalar_index": 65,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 11600066,
+                "parameter_name": "backbone.blocks.3.mlp.fc2.weight",
+                "scalar_index": 110149,
+                "bit_index": 21,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 11600067,
+                "parameter_name": "backbone.blocks.4.attn.proj.weight",
+                "scalar_index": 79732,
+                "bit_index": 16,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          }
+        },
+        "1": {
+          "exit_1": {
+            "exit": 1,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 12100051,
+                "parameter_name": "exit_heads.0.norm.weight",
+                "scalar_index": 140,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 12100052,
+                "parameter_name": "backbone.blocks.0.attn.proj.weight",
+                "scalar_index": 72908,
+                "bit_index": 1,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 12100053,
+                "parameter_name": "exit_heads.0.norm.bias",
+                "scalar_index": 28,
+                "bit_index": 4,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 12100054,
+                "parameter_name": "exit_heads.0.head.weight",
+                "scalar_index": 19579,
+                "bit_index": 11,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 12100055,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.weight",
+                "scalar_index": 201770,
+                "bit_index": 25,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_2": {
+            "exit": 2,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 12200054,
+                "parameter_name": "backbone.blocks.1.norm2.weight",
+                "scalar_index": 184,
+                "bit_index": 2,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 12200055,
+                "parameter_name": "exit_heads.0.head.weight",
+                "scalar_index": 20818,
+                "bit_index": 31,
+                "bit_category": "sign",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 12200056,
+                "parameter_name": "backbone.blocks.0.norm2.bias",
+                "scalar_index": 255,
+                "bit_index": 27,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 12200057,
+                "parameter_name": "exit_heads.1.head.bias",
+                "scalar_index": 7,
+                "bit_index": 20,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 12200058,
+                "parameter_name": "backbone.blocks.1.norm1.weight",
+                "scalar_index": 261,
+                "bit_index": 22,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_3": {
+            "exit": 3,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 12300057,
+                "parameter_name": "backbone.blocks.1.norm2.bias",
+                "scalar_index": 1,
+                "bit_index": 26,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 12300058,
+                "parameter_name": "backbone.blocks.2.mlp.fc2.weight",
+                "scalar_index": 259376,
+                "bit_index": 19,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 12300059,
+                "parameter_name": "backbone.cls_token",
+                "scalar_index": 287,
+                "bit_index": 9,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 12300060,
+                "parameter_name": "backbone.blocks.2.norm2.bias",
+                "scalar_index": 257,
+                "bit_index": 21,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 12300061,
+                "parameter_name": "backbone.blocks.0.norm1.weight",
+                "scalar_index": 48,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_4": {
+            "exit": 4,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 12400060,
+                "parameter_name": "backbone.blocks.3.mlp.fc1.weight",
+                "scalar_index": 168838,
+                "bit_index": 9,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 12400061,
+                "parameter_name": "backbone.blocks.0.mlp.fc2.bias",
+                "scalar_index": 295,
+                "bit_index": 10,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 12400062,
+                "parameter_name": "exit_heads.1.head.bias",
+                "scalar_index": 72,
+                "bit_index": 14,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 12400063,
+                "parameter_name": "backbone.blocks.1.attn.qkv.bias",
+                "scalar_index": 1075,
+                "bit_index": 26,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 12400064,
+                "parameter_name": "backbone.blocks.3.norm1.bias",
+                "scalar_index": 289,
+                "bit_index": 19,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_5": {
+            "exit": 5,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 12500063,
+                "parameter_name": "backbone.blocks.0.mlp.fc2.weight",
+                "scalar_index": 224481,
+                "bit_index": 19,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 12500064,
+                "parameter_name": "backbone.blocks.3.attn.proj.weight",
+                "scalar_index": 140782,
+                "bit_index": 0,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 12500065,
+                "parameter_name": "backbone.blocks.2.norm2.bias",
+                "scalar_index": 202,
+                "bit_index": 2,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 12500066,
+                "parameter_name": "backbone.blocks.1.mlp.fc1.bias",
+                "scalar_index": 329,
+                "bit_index": 5,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 12500067,
+                "parameter_name": "backbone.patch_embed.proj.bias",
+                "scalar_index": 381,
+                "bit_index": 20,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_6": {
+            "exit": 6,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 12600066,
+                "parameter_name": "backbone.blocks.1.attn.qkv.weight",
+                "scalar_index": 321536,
+                "bit_index": 9,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 12600067,
+                "parameter_name": "backbone.blocks.3.norm1.weight",
+                "scalar_index": 171,
+                "bit_index": 14,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 12600068,
+                "parameter_name": "backbone.blocks.4.norm1.bias",
+                "scalar_index": 94,
+                "bit_index": 18,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 12600069,
+                "parameter_name": "exit_heads.4.head.weight",
+                "scalar_index": 24923,
+                "bit_index": 3,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 12600070,
+                "parameter_name": "backbone.blocks.5.mlp.fc1.bias",
+                "scalar_index": 1044,
+                "bit_index": 9,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          }
+        },
+        "2": {
+          "exit_1": {
+            "exit": 1,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 13100054,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.weight",
+                "scalar_index": 392530,
+                "bit_index": 13,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 13100055,
+                "parameter_name": "backbone.blocks.0.norm1.weight",
+                "scalar_index": 196,
+                "bit_index": 11,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 13100056,
+                "parameter_name": "exit_heads.0.head.bias",
+                "scalar_index": 39,
+                "bit_index": 23,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 13100057,
+                "parameter_name": "backbone.blocks.0.attn.proj.bias",
+                "scalar_index": 270,
+                "bit_index": 1,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 13100058,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.bias",
+                "scalar_index": 312,
+                "bit_index": 4,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_2": {
+            "exit": 2,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 13200057,
+                "parameter_name": "backbone.blocks.1.norm2.bias",
+                "scalar_index": 367,
+                "bit_index": 1,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 13200058,
+                "parameter_name": "backbone.blocks.0.attn.qkv.weight",
+                "scalar_index": 162073,
+                "bit_index": 2,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 13200059,
+                "parameter_name": "backbone.cls_token",
+                "scalar_index": 267,
+                "bit_index": 1,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 13200060,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.bias",
+                "scalar_index": 998,
+                "bit_index": 11,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 13200061,
+                "parameter_name": "backbone.blocks.1.mlp.fc2.bias",
+                "scalar_index": 153,
+                "bit_index": 22,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_3": {
+            "exit": 3,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 13300060,
+                "parameter_name": "backbone.blocks.1.attn.proj.weight",
+                "scalar_index": 10369,
+                "bit_index": 21,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 13300061,
+                "parameter_name": "backbone.blocks.1.mlp.fc1.weight",
+                "scalar_index": 161909,
+                "bit_index": 6,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 13300062,
+                "parameter_name": "exit_heads.1.norm.bias",
+                "scalar_index": 110,
+                "bit_index": 16,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 13300063,
+                "parameter_name": "backbone.blocks.2.mlp.fc2.bias",
+                "scalar_index": 112,
+                "bit_index": 11,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 13300064,
+                "parameter_name": "backbone.blocks.1.attn.qkv.bias",
+                "scalar_index": 661,
+                "bit_index": 19,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_4": {
+            "exit": 4,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 13400063,
+                "parameter_name": "backbone.blocks.3.mlp.fc1.weight",
+                "scalar_index": 398617,
+                "bit_index": 17,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 13400064,
+                "parameter_name": "backbone.blocks.3.norm2.bias",
+                "scalar_index": 15,
+                "bit_index": 27,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 13400065,
+                "parameter_name": "backbone.blocks.3.attn.qkv.bias",
+                "scalar_index": 300,
+                "bit_index": 8,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 13400066,
+                "parameter_name": "backbone.pos_embed",
+                "scalar_index": 52994,
+                "bit_index": 29,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 13400067,
+                "parameter_name": "backbone.blocks.2.norm2.bias",
+                "scalar_index": 356,
+                "bit_index": 16,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_5": {
+            "exit": 5,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 13500066,
+                "parameter_name": "exit_heads.0.norm.bias",
+                "scalar_index": 375,
+                "bit_index": 31,
+                "bit_category": "sign",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 13500067,
+                "parameter_name": "backbone.blocks.2.mlp.fc1.weight",
+                "scalar_index": 347708,
+                "bit_index": 17,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 13500068,
+                "parameter_name": "backbone.blocks.4.attn.proj.bias",
+                "scalar_index": 299,
+                "bit_index": 20,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 13500069,
+                "parameter_name": "backbone.blocks.3.norm1.bias",
+                "scalar_index": 287,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 13500070,
+                "parameter_name": "backbone.blocks.2.mlp.fc2.bias",
+                "scalar_index": 363,
+                "bit_index": 28,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          },
+          "exit_6": {
+            "exit": 6,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 13600069,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.weight",
+                "scalar_index": 365406,
+                "bit_index": 2,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 13600070,
+                "parameter_name": "backbone.patch_embed.proj.weight",
+                "scalar_index": 268515,
+                "bit_index": 25,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 13600071,
+                "parameter_name": "exit_heads.1.norm.bias",
+                "scalar_index": 123,
+                "bit_index": 29,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 13600072,
+                "parameter_name": "backbone.blocks.1.norm1.weight",
+                "scalar_index": 377,
+                "bit_index": 23,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 13600073,
+                "parameter_name": "backbone.blocks.3.norm2.bias",
+                "scalar_index": 104,
+                "bit_index": 25,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    "best_exits": {
+      "0": {
+        "selected_exit": 1,
+        "clean_accuracy": 0.0,
+        "faulty_accuracy": 0.0,
+        "accuracy_drop": 0.0,
+        "failure_rate": 0.0,
+        "failure_rate_percent": 0.0,
+        "compute_saved_percent": 83.33333333333334,
+        "compute_saving_basis": "depth_based_proxy_not_measured_flops",
+        "reliability_tolerance_pp": 1.0,
+        "best_mean_faulty_accuracy": 0.0
+      },
+      "1": {
+        "selected_exit": 1,
+        "clean_accuracy": 0.0,
+        "faulty_accuracy": 0.0,
+        "accuracy_drop": 0.0,
+        "failure_rate": 0.0,
+        "failure_rate_percent": 0.0,
+        "compute_saved_percent": 83.33333333333334,
+        "compute_saving_basis": "depth_based_proxy_not_measured_flops",
+        "reliability_tolerance_pp": 1.0,
+        "best_mean_faulty_accuracy": 0.0
+      },
+      "2": {
+        "selected_exit": 1,
+        "clean_accuracy": 0.0,
+        "faulty_accuracy": 0.0,
+        "accuracy_drop": 0.0,
+        "failure_rate": 0.0,
+        "failure_rate_percent": 0.0,
+        "compute_saved_percent": 83.33333333333334,
+        "compute_saving_basis": "depth_based_proxy_not_measured_flops",
+        "reliability_tolerance_pp": 1.0,
+        "best_mean_faulty_accuracy": 0.0
+      }
+    },
+    "comparison": {
+      "global_full_depth_before": {
+        "exit": 6,
+        "clean_accuracy": 0.0,
+        "mean_faulty_accuracy": 0.0,
+        "std_faulty_accuracy": 0.0,
+        "accuracy_drop": 0.0,
+        "failure_rate": 0.0,
+        "failure_rate_percent": 0.0,
+        "catastrophic_trial_rate": 1.0,
+        "number_of_fault_trials": 5,
+        "failure_threshold_pp": 5.0,
+        "clean_nonfinite_batches": 1,
+        "trials": [
+          {
+            "trial": 0,
+            "seed": 600060,
+            "parameter_name": "exit_heads.4.norm.bias",
+            "scalar_index": 181,
+            "bit_index": 29,
+            "bit_category": "exponent",
+            "faulty_accuracy": 0.0,
+            "accuracy_drop_pp": 0.0,
+            "failed": false,
+            "nonfinite_batches": 1
+          },
+          {
+            "trial": 1,
+            "seed": 600061,
+            "parameter_name": "backbone.blocks.5.mlp.fc1.bias",
+            "scalar_index": 1340,
+            "bit_index": 18,
+            "bit_category": "mantissa",
+            "faulty_accuracy": 0.0,
+            "accuracy_drop_pp": 0.0,
+            "failed": false,
+            "nonfinite_batches": 1
+          },
+          {
+            "trial": 2,
+            "seed": 600062,
+            "parameter_name": "backbone.blocks.4.attn.qkv.bias",
+            "scalar_index": 777,
+            "bit_index": 29,
+            "bit_category": "exponent",
+            "faulty_accuracy": 0.0,
+            "accuracy_drop_pp": 0.0,
+            "failed": false,
+            "nonfinite_batches": 1
+          },
+          {
+            "trial": 3,
+            "seed": 600063,
+            "parameter_name": "exit_heads.1.head.bias",
+            "scalar_index": 42,
+            "bit_index": 10,
+            "bit_category": "mantissa",
+            "faulty_accuracy": 0.0,
+            "accuracy_drop_pp": 0.0,
+            "failed": false,
+            "nonfinite_batches": 1
+          },
+          {
+            "trial": 4,
+            "seed": 600064,
+            "parameter_name": "backbone.blocks.2.attn.qkv.bias",
+            "scalar_index": 431,
+            "bit_index": 15,
+            "bit_category": "mantissa",
+            "faulty_accuracy": 0.0,
+            "accuracy_drop_pp": 0.0,
+            "failed": false,
+            "nonfinite_batches": 1
+          }
+        ]
+      },
+      "global_full_depth_after": {
+        "exit": 6,
+        "clean_accuracy": 0.0,
+        "mean_faulty_accuracy": 0.0,
+        "std_faulty_accuracy": 0.0,
+        "accuracy_drop": 0.0,
+        "failure_rate": 0.0,
+        "failure_rate_percent": 0.0,
+        "catastrophic_trial_rate": 1.0,
+        "number_of_fault_trials": 5,
+        "failure_threshold_pp": 5.0,
+        "clean_nonfinite_batches": 1,
+        "trials": [
+          {
+            "trial": 0,
+            "seed": 10600060,
+            "parameter_name": "backbone.blocks.2.mlp.fc2.weight",
+            "scalar_index": 66113,
+            "bit_index": 29,
+            "bit_category": "exponent",
+            "faulty_accuracy": 0.0,
+            "accuracy_drop_pp": 0.0,
+            "failed": false,
+            "nonfinite_batches": 1
+          },
+          {
+            "trial": 1,
+            "seed": 10600061,
+            "parameter_name": "backbone.blocks.1.mlp.fc1.bias",
+            "scalar_index": 841,
+            "bit_index": 5,
+            "bit_category": "mantissa",
+            "faulty_accuracy": 0.0,
+            "accuracy_drop_pp": 0.0,
+            "failed": false,
+            "nonfinite_batches": 1
+          },
+          {
+            "trial": 2,
+            "seed": 10600062,
+            "parameter_name": "backbone.blocks.0.mlp.fc2.weight",
+            "scalar_index": 148383,
+            "bit_index": 11,
+            "bit_category": "mantissa",
+            "faulty_accuracy": 0.0,
+            "accuracy_drop_pp": 0.0,
+            "failed": false,
+            "nonfinite_batches": 1
+          },
+          {
+            "trial": 3,
+            "seed": 10600063,
+            "parameter_name": "backbone.blocks.4.norm1.weight",
+            "scalar_index": 296,
+            "bit_index": 1,
+            "bit_category": "mantissa",
+            "faulty_accuracy": 0.0,
+            "accuracy_drop_pp": 0.0,
+            "failed": false,
+            "nonfinite_batches": 1
+          },
+          {
+            "trial": 4,
+            "seed": 10600064,
+            "parameter_name": "backbone.blocks.2.norm1.weight",
+            "scalar_index": 15,
+            "bit_index": 2,
+            "bit_category": "mantissa",
+            "faulty_accuracy": 0.0,
+            "accuracy_drop_pp": 0.0,
+            "failed": false,
+            "nonfinite_batches": 1
+          }
+        ]
+      },
+      "clients_at_selected_exits": {
+        "0": {
+          "selected_exit": 1,
+          "before": {
+            "exit": 1,
+            "clean_accuracy": 1.5625,
+            "mean_faulty_accuracy": 1.5625,
+            "std_faulty_accuracy": 0.6987712429686843,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 0.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 0,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 1100048,
+                "parameter_name": "exit_heads.0.norm.bias",
+                "scalar_index": 206,
+                "bit_index": 12,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 1.5625,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 1,
+                "seed": 1100049,
+                "parameter_name": "backbone.blocks.0.attn.qkv.bias",
+                "scalar_index": 0,
+                "bit_index": 30,
+                "bit_category": "exponent",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 2,
+                "seed": 1100050,
+                "parameter_name": "backbone.patch_embed.proj.bias",
+                "scalar_index": 124,
+                "bit_index": 3,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.78125,
+                "accuracy_drop_pp": 0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 3,
+                "seed": 1100051,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.bias",
+                "scalar_index": 59,
+                "bit_index": 2,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.78125,
+                "accuracy_drop_pp": 0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 4,
+                "seed": 1100052,
+                "parameter_name": "backbone.cls_token",
+                "scalar_index": 276,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              }
+            ]
+          },
+          "after": {
+            "exit": 1,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 11100048,
+                "parameter_name": "exit_heads.0.norm.bias",
+                "scalar_index": 88,
+                "bit_index": 11,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 11100049,
+                "parameter_name": "backbone.patch_embed.proj.weight",
+                "scalar_index": 294369,
+                "bit_index": 8,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 11100050,
+                "parameter_name": "backbone.blocks.0.mlp.fc2.bias",
+                "scalar_index": 348,
+                "bit_index": 5,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 11100051,
+                "parameter_name": "backbone.blocks.0.norm2.bias",
+                "scalar_index": 263,
+                "bit_index": 0,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 11100052,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.bias",
+                "scalar_index": 1451,
+                "bit_index": 11,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          }
+        },
+        "1": {
+          "selected_exit": 1,
+          "before": {
+            "exit": 1,
+            "clean_accuracy": 3.90625,
+            "mean_faulty_accuracy": 2.96875,
+            "std_faulty_accuracy": 0.3125,
+            "accuracy_drop": 0.9375,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 0.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 0,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 2100051,
+                "parameter_name": "exit_heads.0.norm.bias",
+                "scalar_index": 75,
+                "bit_index": 31,
+                "bit_category": "sign",
+                "faulty_accuracy": 3.125,
+                "accuracy_drop_pp": 0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 1,
+                "seed": 2100052,
+                "parameter_name": "backbone.blocks.0.mlp.fc2.weight",
+                "scalar_index": 145312,
+                "bit_index": 19,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 3.125,
+                "accuracy_drop_pp": 0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 2,
+                "seed": 2100053,
+                "parameter_name": "backbone.blocks.0.norm1.weight",
+                "scalar_index": 87,
+                "bit_index": 6,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 3.125,
+                "accuracy_drop_pp": 0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 3,
+                "seed": 2100054,
+                "parameter_name": "backbone.pos_embed",
+                "scalar_index": 17218,
+                "bit_index": 5,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": 1.5625,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 4,
+                "seed": 2100055,
+                "parameter_name": "backbone.patch_embed.proj.weight",
+                "scalar_index": 136594,
+                "bit_index": 8,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 3.125,
+                "accuracy_drop_pp": 0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              }
+            ]
+          },
+          "after": {
+            "exit": 1,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 12100051,
+                "parameter_name": "exit_heads.0.norm.weight",
+                "scalar_index": 140,
+                "bit_index": 7,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 12100052,
+                "parameter_name": "backbone.blocks.0.attn.proj.weight",
+                "scalar_index": 72908,
+                "bit_index": 1,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 12100053,
+                "parameter_name": "exit_heads.0.norm.bias",
+                "scalar_index": 28,
+                "bit_index": 4,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 12100054,
+                "parameter_name": "exit_heads.0.head.weight",
+                "scalar_index": 19579,
+                "bit_index": 11,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 12100055,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.weight",
+                "scalar_index": 201770,
+                "bit_index": 25,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          }
+        },
+        "2": {
+          "selected_exit": 1,
+          "before": {
+            "exit": 1,
+            "clean_accuracy": 1.5625,
+            "mean_faulty_accuracy": 2.34375,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": -0.78125,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 0.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 0,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 3100054,
+                "parameter_name": "backbone.blocks.0.mlp.fc2.weight",
+                "scalar_index": 250954,
+                "bit_index": 11,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 1,
+                "seed": 3100055,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.weight",
+                "scalar_index": 32842,
+                "bit_index": 18,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 2,
+                "seed": 3100056,
+                "parameter_name": "backbone.patch_embed.proj.weight",
+                "scalar_index": 33730,
+                "bit_index": 6,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 3,
+                "seed": 3100057,
+                "parameter_name": "exit_heads.0.norm.bias",
+                "scalar_index": 194,
+                "bit_index": 16,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              },
+              {
+                "trial": 4,
+                "seed": 3100058,
+                "parameter_name": "exit_heads.0.norm.weight",
+                "scalar_index": 105,
+                "bit_index": 6,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 2.34375,
+                "accuracy_drop_pp": -0.78125,
+                "failed": false,
+                "nonfinite_batches": 0
+              }
+            ]
+          },
+          "after": {
+            "exit": 1,
+            "clean_accuracy": 0.0,
+            "mean_faulty_accuracy": 0.0,
+            "std_faulty_accuracy": 0.0,
+            "accuracy_drop": 0.0,
+            "failure_rate": 0.0,
+            "failure_rate_percent": 0.0,
+            "catastrophic_trial_rate": 1.0,
+            "number_of_fault_trials": 5,
+            "failure_threshold_pp": 5.0,
+            "clean_nonfinite_batches": 1,
+            "trials": [
+              {
+                "trial": 0,
+                "seed": 13100054,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.weight",
+                "scalar_index": 392530,
+                "bit_index": 13,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 1,
+                "seed": 13100055,
+                "parameter_name": "backbone.blocks.0.norm1.weight",
+                "scalar_index": 196,
+                "bit_index": 11,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 2,
+                "seed": 13100056,
+                "parameter_name": "exit_heads.0.head.bias",
+                "scalar_index": 39,
+                "bit_index": 23,
+                "bit_category": "exponent",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 3,
+                "seed": 13100057,
+                "parameter_name": "backbone.blocks.0.attn.proj.bias",
+                "scalar_index": 270,
+                "bit_index": 1,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              },
+              {
+                "trial": 4,
+                "seed": 13100058,
+                "parameter_name": "backbone.blocks.0.mlp.fc1.bias",
+                "scalar_index": 312,
+                "bit_index": 4,
+                "bit_category": "mantissa",
+                "faulty_accuracy": 0.0,
+                "accuracy_drop_pp": 0.0,
+                "failed": false,
+                "nonfinite_batches": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    "fine_tuning_history": [
+      {
+        "round": 1,
+        "participating_clients": [
+          1
+        ],
+        "mean_train_loss": NaN,
+        "mean_train_accuracy": 0.983974440036155,
+        "global_test_accuracy": 1.0
+      }
+    ],
+    "checkpoints": {
+      "clean": "results/checkpoints/clean_model.pt",
+      "reliability_aware": "results/checkpoints/reliability_model.pt"
+    }
+  }
+}
