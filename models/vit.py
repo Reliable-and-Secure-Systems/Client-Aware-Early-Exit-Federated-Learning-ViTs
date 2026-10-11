@@ -41,20 +41,32 @@ class ViTWithExits(nn.Module):
             drop_path_rate=drop_path_rate,
         )
 
-        self.blocks = self.backbone.blocks
-
+        # Keep the transformer blocks registered in exactly one place.
+        # Registering the same ModuleList both as backbone.blocks and self.blocks
+        # makes torch.func.functional_call treat those parameters as tied aliases,
+        # which can leave a faulted non-leaf tensor installed after a stateless call.
         if depth is not None:
-            self.blocks = nn.ModuleList(list(self.blocks)[:depth])
+            self.backbone.blocks = nn.ModuleList(list(self.backbone.blocks)[:depth])
 
-        self.depth = len(self.blocks)
+        self.depth = len(self.backbone.blocks)
         embed_dim = self.backbone.embed_dim
 
         self.exit_heads = nn.ModuleList(
             [ExitHead(embed_dim, num_classes) for _ in range(self.depth)]
         )
 
-    def forward(self, x):
-        return self.forward_until_exit(x, max_exit=self.depth - 1)
+
+    @property
+    def blocks(self):
+        """Convenience view without registering backbone.blocks a second time."""
+        return self.backbone.blocks
+
+    def forward(self, x, max_exit=None):
+        # Optional max_exit keeps the original full-depth behavior while enabling
+        # stateless faulted forwards via torch.func.functional_call.
+        if max_exit is None:
+            max_exit = self.depth - 1
+        return self.forward_until_exit(x, max_exit=max_exit)
 
     def _forward_features_start(self, x):
         x = self.backbone.patch_embed(x)

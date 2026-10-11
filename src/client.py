@@ -5,7 +5,15 @@ import torch.optim as optim
 from torch.utils.data import DataLoader, Subset
 import numpy as np
 import math
+import random
 from models.vit import get_vit_cifar, EarlyExitLoss, DEPTH
+from src.reliability import (
+    classification_loss,
+    consistency_kl,
+    evaluate_model_reliability,
+    functional_faulted_forward_until_exit,
+    sample_fault_spec,
+)
 
 
 def _rand_bbox(h, w, lam):
@@ -201,6 +209,10 @@ class Client:
         lr_schedule="cosine",
         attn_drop_rate=0.0,
         train_max_exit_idx=None,
+        reliability_aware_ft=False,
+        fault_probability=0.0,
+        reliability_lambda=0.0,
+        fault_seed=None,
     ):
         """train_max_exit_idx: if set, 0-based last exit to train (full model = depth-1), overriding assigned_exit."""
         model = self._make_model(drop_path_rate, attn_drop_rate).train()
@@ -233,6 +245,7 @@ class Client:
         epoch_acc = []
         use_mixup = mixup_alpha > 0
         use_cutmix = cutmix_alpha > 0
+        reliability_rng = random.Random(fault_seed)
 
         for epoch in range(epochs):
             batch_loss = []
@@ -264,6 +277,8 @@ class Client:
                     optimizer.zero_grad()
                     outputs = model.forward_until_exit(mixed_x, max_exit=max_exit)
                     loss = criterion(outputs, soft_labels, max_exit=max_exit)
+                    reliability_inputs = mixed_x
+                    reliability_targets = soft_labels
                 elif use_mixup:
                     lam_m = float(np.random.beta(mixup_alpha, mixup_alpha))
                     idx = torch.randperm(images.size(0), device=images.device)
@@ -275,10 +290,14 @@ class Client:
                     optimizer.zero_grad()
                     outputs = model.forward_until_exit(mixed_x, max_exit=max_exit)
                     loss = criterion(outputs, soft_labels, max_exit=max_exit)
+                    reliability_inputs = mixed_x
+                    reliability_targets = soft_labels
                 else:
                     optimizer.zero_grad()
                     outputs = model.forward_until_exit(images, max_exit=max_exit)
                     loss = criterion(outputs, labels, max_exit=max_exit)
+                    reliability_inputs = images
+                    reliability_targets = labels
 
                 if mu > 0 and global_params is not None:
                     prox = 0.0
@@ -287,8 +306,36 @@ class Client:
                             prox += ((param - global_params[name]) ** 2).sum()
                     loss = loss + (mu / 2.0) * prox
 
+                if (
+                    reliability_aware_ft
+                    and reliability_lambda > 0.0
+                    and fault_probability > 0.0
+                    and reliability_rng.random() < fault_probability
+                ):
+                    fault = sample_fault_spec(
+                        model,
+                        max_exit=max_exit,
+                        rng=reliability_rng,
+                        trainable_only=True,
+                    )
+                    faulty_outputs, _ = functional_faulted_forward_until_exit(
+                        model,
+                        reliability_inputs,
+                        max_exit=max_exit,
+                        fault=fault,
+                        straight_through=True,
+                    )
+                    faulty_logits = faulty_outputs[-1]
+                    clean_logits = outputs[-1]
+                    if torch.isfinite(faulty_logits).all():
+                        fault_cls = classification_loss(faulty_logits, reliability_targets)
+                        fault_consistency = consistency_kl(faulty_logits, clean_logits)
+                        reliability_loss = fault_cls + fault_consistency
+                        if torch.isfinite(reliability_loss):
+                            loss = loss + float(reliability_lambda) * reliability_loss
+
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=5.0)
                 optimizer.step()
 
                 batch_loss.append(loss.item())
@@ -403,6 +450,30 @@ class Client:
             exit_idx + 1: 100.0 * hits / total
             for exit_idx, hits in enumerate(correct)
         }
+
+    def evaluate_reliability(
+        self,
+        global_weights,
+        batch_size=128,
+        fault_trials=20,
+        failure_drop_pp=5.0,
+        seed=42,
+        max_batches=0,
+    ):
+        """Evaluate transient FP32 parameter-fault reliability at every exit."""
+        model = self._make_model(0.0, 0.0)
+        model.load_state_dict(global_weights)
+        model.eval()
+        dataloader = DataLoader(self.dataset, batch_size=batch_size, shuffle=False)
+        return evaluate_model_reliability(
+            model,
+            dataloader,
+            self.device,
+            fault_trials=fault_trials,
+            failure_drop_pp=failure_drop_pp,
+            seed=seed,
+            max_batches=max_batches,
+        )
 
     def compute_complexity_profile(self, global_weights, probe_exit=2, batch_size=64):
         label_dist = self.get_class_distribution(self.dataset.dataset)
